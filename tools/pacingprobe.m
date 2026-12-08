@@ -30,7 +30,8 @@
 //   the screen <flip> ms from a refresh (negative: before it), in the blank between two pictures,
 //   where switching pictures shows no tear. The frame starts <budget> ms before that time. With
 //   hold=1 (the default) it is drawn, the GPU finishes it, and the drawable is presented by itself
-//   <lead> ms before the time; hold=2 presents it then in a command buffer of its own; hold=0
+//   <lead> ms before the time; hold=2 presents it then in a command buffer of its own; hold=3
+//   draws into a texture of our own and copies it to the drawable in that command buffer; hold=0
 //   presents it with the drawing, so it shows when the GPU is done. at=1 (with hold=0) uses
 //   presentDrawable:atTime:. The refreshes come from a CVDisplayLink;
 //   offset=<ms> is how much later than its timestamps the screen takes a frame with vsync on (the
@@ -78,6 +79,8 @@ typedef struct
 	double vbl;      // the last refresh the CVDisplayLink saw when it was handed over, and the period
 	double vper;
 	double goal;     // scan: when it should reach the screen
+	double sched;    // hold=2: the present-only command buffer was scheduled, its GPU began and ended
+	double sgpu0, sgpu1;
 } frame_t;
 
 enum { QUEUE, LATE, WAIT, WAITQ, LINK, LINKTHREAD, TIMER, NEXT, SCAN };
@@ -792,7 +795,7 @@ int main( int argc, char **argv )
 				{
 					// drawn and finished first; the drawable is then presented by itself at its time,
 					// so it reaches the screen when we choose, not whenever the GPU is done
-					id<MTLCommandBuffer> draw = encode( d ? d.texture : offscreen, i );
+					id<MTLCommandBuffer> draw = encode( d && opt_hold != 3 ? d.texture : offscreen, i );
 					double hand = F[i].goal - opt_lead / 1e3;
 
 					[draw commit];
@@ -816,12 +819,27 @@ int main( int argc, char **argv )
 						}];
 						F[i].handed = CACurrentMediaTime();
 						F[i].vbl = vbl_read( &F[i].vper );
-						if( opt_hold == 2 )
+						if( opt_hold >= 2 )
 						{
-							// a command buffer with nothing in it but the present
+							// a command buffer of its own with the present: with hold=3 the frame, drawn into
+							// a texture of our own, is copied into the drawable first, so it has GPU work
 							id<MTLCommandBuffer> show = [queue commandBuffer];
 
+							if( opt_hold == 3 )
+							{
+								id<MTLBlitCommandEncoder> blit = [show blitCommandEncoder];
+
+								[blit copyFromTexture:offscreen sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake( 0, 0, 0 )
+									sourceSize:MTLSizeMake( MIN( offscreen.width, d.texture.width ), MIN( offscreen.height, d.texture.height ), 1 )
+									toTexture:d.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake( 0, 0, 0 )];
+								[blit endEncoding];
+							}
 							[show presentDrawable:d];
+							[show addScheduledHandler:^( id<MTLCommandBuffer> b ) { F[i].sched = CACurrentMediaTime(); }];
+							[show addCompletedHandler:^( id<MTLCommandBuffer> b ) {
+								F[i].sgpu0 = b.GPUStartTime;
+								F[i].sgpu1 = b.GPUEndTime;
+							}];
 							[show commit];
 						}
 						else
@@ -887,10 +905,10 @@ int main( int argc, char **argv )
 				// times in ms from the first frame's start; 0 when not known
 				double t0 = F[0].start;
 #define MS( x ) (( x ) > 0.0 ? (( x ) - t0 ) * 1e3 : 0.0 )
-				fprintf( f, "frame start handed done shown refresh period goal\n" );
+				fprintf( f, "frame start handed done shown refresh period goal sched gpu_start gpu_end\n" );
 				for( int k = 0; k < i; k++ )
-					fprintf( f, "%d %.3f %.3f %.3f %.3f %.3f %.4f %.3f\n", k, MS( F[k].start ), MS( F[k].handed ), MS( F[k].done ),
-						MS( F[k].shown ), MS( F[k].vbl ), F[k].vper * 1e3, MS( F[k].goal ));
+					fprintf( f, "%d %.3f %.3f %.3f %.3f %.3f %.4f %.3f %.3f %.3f %.3f\n", k, MS( F[k].start ), MS( F[k].handed ), MS( F[k].done ),
+						MS( F[k].shown ), MS( F[k].vbl ), F[k].vper * 1e3, MS( F[k].goal ), MS( F[k].sched ), MS( F[k].sgpu0 ), MS( F[k].sgpu1 ));
 #undef MS
 				fclose( f );
 			}
