@@ -1,5 +1,5 @@
 diff --git a/ref/gl/gl_local.h b/ref/gl/gl_local.h
-index 1a9b4392..1852f032 100644
+index 1a9b4392..a05b7896 100644
 --- a/ref/gl/gl_local.h
 +++ b/ref/gl/gl_local.h
 @@ -41,6 +41,9 @@ void VGL_ShimEndFrame( void );
@@ -12,11 +12,31 @@ index 1a9b4392..1852f032 100644
  
  #ifndef offsetof
  #ifdef __GNUC__
+@@ -816,6 +819,9 @@ extern convar_t r_ripple_updatetime;
+ extern convar_t r_ripple_spawntime;
+ extern convar_t r_large_lightmaps;
+ extern convar_t r_scene_scale;
++#if XASH_METAL
++extern convar_t gl_frame_delay;
++#endif
+ 
+ //
+ // engine shared convars
 diff --git a/ref/gl/gl_opengl.c b/ref/gl/gl_opengl.c
-index 91631823..aab12b8e 100644
+index 91631823..519d36a4 100644
 --- a/ref/gl/gl_opengl.c
 +++ b/ref/gl/gl_opengl.c
-@@ -635,6 +635,9 @@ void GAME_EXPORT *GL_GetProcAddress( const char *name )
+@@ -41,6 +41,9 @@ CVAR_DEFINE_AUTO( r_ripple_updatetime, "0.05", FCVAR_GLCONFIG, "how fast ripple
+ CVAR_DEFINE_AUTO( r_ripple_spawntime, "0.1", FCVAR_GLCONFIG, "how fast new ripples spawn" );
+ CVAR_DEFINE_AUTO( r_large_lightmaps, "0", FCVAR_GLCONFIG|FCVAR_LATCH, "enable larger lightmap atlas textures (might break custom renderer mods)" );
+ CVAR_DEFINE_AUTO( r_scene_scale, "1.0", FCVAR_GLCONFIG, "render the 3D scene at this fraction of the window resolution (0.1 to 8.0), HUD is unaffected" );
++#if XASH_METAL
++CVAR_DEFINE_AUTO( gl_frame_delay, "1", FCVAR_GLCONFIG, "with vsync, start each frame as late as the last frames allow, for less input lag (0: off)" );
++#endif
+ 
+ 
+ gl_globals_t	tr;
+@@ -635,6 +638,9 @@ void GAME_EXPORT *GL_GetProcAddress( const char *name )
  #if XASH_PS4
  	// OpenGL is implemented by the renderer itself, the engine only has the device
  	return GNM_ShimGetProcAddress( name );
@@ -26,7 +46,7 @@ index 91631823..aab12b8e 100644
  #else
  	return gEngfuncs.GL_GetProcAddress( name );
  #endif
-@@ -1090,6 +1093,9 @@ static void GL_InitExtensionsBigGL( void )
+@@ -1090,6 +1096,9 @@ static void GL_InitExtensionsBigGL( void )
  #elif XASH_PS4
  	// gnm_shim implements only GL1.1 functions that are used
  	GL_SetExtension( GL_OPENGL_110, true );
@@ -36,7 +56,17 @@ index 91631823..aab12b8e 100644
  #endif
  #if !XASH_GLES && !XASH_GL_STATIC
  	if( gEngfuncs.Sys_CheckParm( "-gl2shim" ))
-@@ -1330,6 +1336,26 @@ static void GL_RemoveCommands( void )
+@@ -1252,6 +1261,9 @@ static void GL_InitCommands( void )
+ 	gEngfuncs.Cvar_RegisterVariable( &r_vbo_detail );
+ 	gEngfuncs.Cvar_RegisterVariable( &r_large_lightmaps );
+ 	gEngfuncs.Cvar_RegisterVariable( &r_scene_scale );
++#if XASH_METAL
++	gEngfuncs.Cvar_RegisterVariable( &gl_frame_delay );
++#endif
+ 
+ 	gEngfuncs.Cvar_RegisterVariable( &gl_extensions );
+ 	gEngfuncs.Cvar_RegisterVariable( &gl_texture_nearest );
+@@ -1330,6 +1342,26 @@ static void GL_RemoveCommands( void )
  	gEngfuncs.Cmd_RemoveCommand( "timerefresh" );
  }
  
@@ -63,7 +93,7 @@ index 91631823..aab12b8e 100644
  /*
  ===============
  R_Init
-@@ -1348,7 +1374,12 @@ qboolean R_Init( void )
+@@ -1348,7 +1380,12 @@ qboolean R_Init( void )
  	r_temppool = Mem_AllocPool( "Render Zone" );
  
  	// create the window and set up the context
@@ -76,7 +106,7 @@ index 91631823..aab12b8e 100644
  	{
  		GL_RemoveCommands();
  		gEngfuncs.R_Free_Video();
-@@ -1405,6 +1436,9 @@ void R_Shutdown( void )
+@@ -1405,6 +1442,9 @@ void R_Shutdown( void )
  #if XASH_PS4
  	GNM_ShimShutdown();
  #endif
@@ -86,7 +116,7 @@ index 91631823..aab12b8e 100644
  
  	// shut down OS specific OpenGL stuff like contexts, etc.
  	gEngfuncs.R_Free_Video();
-@@ -1629,6 +1663,18 @@ void GL_OnContextCreated( void )
+@@ -1629,6 +1669,18 @@ void GL_OnContextCreated( void )
  		gEngfuncs.Host_Error( "%s: can't initialize OpenGL over GNM\n", __func__ );
  #endif
  
@@ -105,7 +135,7 @@ index 91631823..aab12b8e 100644
  	gEngfuncs.GL_GetAttribute( REF_GL_RED_SIZE, &colorBits[0] );
  	gEngfuncs.GL_GetAttribute( REF_GL_GREEN_SIZE, &colorBits[1] );
  	gEngfuncs.GL_GetAttribute( REF_GL_BLUE_SIZE, &colorBits[2] );
-@@ -1642,6 +1688,7 @@ void GL_OnContextCreated( void )
+@@ -1642,6 +1694,7 @@ void GL_OnContextCreated( void )
  	gEngfuncs.GL_GetAttribute( REF_GL_MULTISAMPLESAMPLES, &glConfig.msaasamples );
  	gEngfuncs.GL_GetAttribute( REF_GL_CONTEXT_MAJOR_VERSION, &glConfig.version_major );
  	gEngfuncs.GL_GetAttribute( REF_GL_CONTEXT_MINOR_VERSION, &glConfig.version_minor );
@@ -114,7 +144,7 @@ index 91631823..aab12b8e 100644
  #if XASH_WES
  	wes_init( "" );
 diff --git a/ref/gl/gl_rmain.c b/ref/gl/gl_rmain.c
-index 37845a20..d0aff2f9 100644
+index 37845a20..f1a0c9a1 100644
 --- a/ref/gl/gl_rmain.c
 +++ b/ref/gl/gl_rmain.c
 @@ -1175,7 +1175,11 @@ void R_EndFrame( void )
@@ -122,7 +152,7 @@ index 37845a20..d0aff2f9 100644
  	R_NudgePresent();
  #endif
 +#if XASH_METAL
-+	MTL_ShimEndFrame( gl_vsync->value );
++	MTL_ShimEndFrame( gl_vsync->value, gl_frame_delay.value );
 +#else
  	gEngfuncs.GL_SwapBuffers();
 +#endif

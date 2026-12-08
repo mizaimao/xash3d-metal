@@ -81,8 +81,14 @@ does the same. Time from the start of drawing a frame to it being on screen:
 | MacBook Air, 120 Hz external display, fullscreen | 22 ms | 16 ms |
 | M1 Max, 60 Hz display, window | 59 to 62 ms | 47 to 48 ms |
 
-33 ms is also what Apple's `CAMetalDisplayLink` gives on the Air's display, so there doesn't seem
-to be more to gain with vsync.
+33 ms is also what Apple's `CAMetalDisplayLink` gives on the Air's display. macOS shows a frame two
+refreshes after the one it was handed over in, even with nothing queued, so what is left to gain
+is the start of the frame: `gl_frame_delay 1` (the default) holds the engine after each refresh,
+before it reads input, for as long as the last 60 frames allow, like RetroArch's automatic frame
+delay. Counter-Strike on the Air's built-in display, vsync on, from reading input to the screen:
+33.0 ms without it, 27.6 ms with it, and no more missed refreshes. On an M1 Max, where frames
+took longer and varied more, it gained 0 to 1 ms. `gl_frame_delay 0` turns it off; it does
+nothing with vsync off.
 
 With vsync off, Condition Zero (ten bots, `fps_max 120`) runs at 120 fps on the Air, with frames
 on screen 7.3 to 7.8 ms after drawing starts, on both displays.

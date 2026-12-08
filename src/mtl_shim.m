@@ -293,7 +293,40 @@ moment it has been visible once (wgpu-hal src/metal/surface.rs, "this avoids a 1
 nextDrawable()"; "Only drawables presented while the window was visible get stuck"). The same
 here with vsync: those frames go into a target of our own, and the game sleeps a refresh
 between them.
+
+Frame delay (gl_frame_delay 1, the default)
+
+macOS shows a frame two refreshes after the refresh in which it was given to the screen, also
+with no frame waiting before it (held back until the one before was shown: still 32 ms from the
+input to the screen, at 30 fps). With the buffer taken ahead the game is let go right after a
+refresh, its frame is ready a few ms later and then waits for the refresh to end. RetroArch's
+frame delay (gfx/video_driver.c, video_frame_delay, and its "Automatic Frame Delay") lets the game
+go later in the refresh instead, so the input it reads is that much newer; NVIDIA's Reflex does
+the same on the GPU's side, submitting frames "just in time". Measured on an M1 Max (60 Hz)
+with a fixed delay (MTL_SHIM_DELAY=ms, for tests): 32 ms became 28 at 4 ms of delay and 24 at 7;
+at 9 the frames, about 5 ms of work each, no longer made their refresh. With the automatic delay
+below, a Counter-Strike demo on a MacBook Air (M5, 60 Hz) went from 33.0 to 27.6 ms with no more
+late refreshes; on the M1 Max, whose frames vary more, it gained 0 to 1 ms.
+
+So the delay follows the frames, as RetroArch's automatic mode does: the most time any of the
+last FD_FRAMES frames took from being let go to the GPU's end, and a reserve of FD_RESERVE, must
+fit before the next refresh. It is never more than 3/4 of a refresh, RetroArch's starting target.
+With 4 ms of delay, frames done up to 17 ms after the refresh they were let go in still made the
+next one, so the reserve is small. A frame shown a refresh late adds a ms to the reserve when the
+game was held for it and it was done within the reserve or after (macOS shows about ten frames a
+minute late with no delay; those don't count); after FD_HOLD seconds without one the reserve
+shrinks back slowly. The refreshes are taken from the drawables' presentedTime, a screen period
+apart; nothing waits on those handlers, a late one only leaves an older refresh to count on from.
 */
+#define FD_FRAMES      60      // the frames the delay follows, a second at 60 Hz
+#define FD_RESERVE     0.0015  // the least time left free before a refresh, in s
+#define FD_HOLD        3.0     // s without a late frame before the reserve shrinks
+#define FD_RECENT      16      // frames whose work the presented handler can look up
+
+static bool frame_delay_on = true;            // gl_frame_delay
+static double frame_delayed;                  // how long the game was held after the refresh, for this frame
+static double frame_start = -1.0;             // when it was let go, from that refresh; -1: not known
+
 #define PACE_TRACE     32      // frames remembered for MTL_SHIM_STATS
 
 static pthread_mutex_t pace_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -302,6 +335,16 @@ static struct
 	// under pace_lock: the presented and completed handlers run on threads of Metal's
 	uint64_t presented;  // frames given to the screen
 	uint64_t shown;      // the newest of them the screen has shown or dropped
+	// frame delay
+	double refresh;              // the newest presentedTime: a refresh of the screen
+	double fd_period;            // the screen's period when the last frame ended
+	double fd_work[FD_FRAMES];   // from letting the game go to the GPU's end, of the last frames
+	uint64_t fd_works;           // frames written into fd_work
+	uint64_t fd_recent_n[FD_RECENT]; // of the frame n: n, and its time as in fd_work
+	double fd_recent_work[FD_RECENT];
+	double fd_reserve;           // FD_RESERVE and what late frames added
+	double fd_late_at;           // when the last frame shown late with the delay on was shown
+	uint64_t fd_late;            // how many
 	// MTL_SHIM_STATS
 	double last_shown;   // when the screen showed its newest frame
 	double period;       // the screen's refresh period, 0 when not known
@@ -319,9 +362,16 @@ static struct
 	struct
 	{
 		uint64_t n;
-		double begun, let_go, buffer, drawn, done, gpu, shown, handler, waited;
+		double begun, let_go, buffer, drawn, done, gpu, shown, handler, waited, delayed;
+		uint64_t pipes, tex_new, tex_bytes, draws; // the counts below when the frame ended
 	} trace[PACE_TRACE];
 } pace;
+
+// MTL_SHIM_PACELOG=file in the environment: one line a frame in that file, written when the frame
+// leaves the trace (PACE_TRACE frames later, when its handlers have long run). Counts of what
+// can make a frame slow, since the start:
+static FILE *pace_log;
+static uint64_t pipes_made, textures_made, texture_bytes, draws_made;
 
 
 // textures by OpenGL name
@@ -1072,6 +1122,7 @@ static bool convert_pixels( uint8_t *dst, const void *src, int w, int h, GLenum 
 static void upload_level( mtex_t *t, int level, int x, int y, int w, int h, const uint8_t *rgba )
 {
 	[t->tex replaceRegion:MTLRegionMake2D( x, y, w, h ) mipmapLevel:level withBytes:rgba bytesPerRow:(NSUInteger)w * 4];
+	texture_bytes += (uint64_t)w * h * 4;
 }
 
 // makes the Metal texture from the levels given so far
@@ -1097,6 +1148,7 @@ static void realize_texture( mtex_t *t )
 		desc.usage = MTLTextureUsageShaderRead;
 		desc.storageMode = MTLStorageModeShared;
 		t->tex = [device newTextureWithDescriptor:desc];
+		textures_made++;
 	}
 
 	t->width = t->dw[0];
@@ -1360,6 +1412,7 @@ static id<MTLRenderPipelineState> pipeline_for( bool blend, int src, int dst, MT
 		d.depthAttachmentPixelFormat = DEPTH_FORMAT;
 		d.stencilAttachmentPixelFormat = DEPTH_FORMAT;
 		p = [device newRenderPipelineStateWithDescriptor:d error:&err];
+		pipes_made++;
 		if( !p )
 			LOG( "can't make a pipeline: %s\n", err.localizedDescription.UTF8String );
 	}
@@ -1541,6 +1594,38 @@ static void pace_print_slow( void )
 		LOG( "%s\n", text[i] );
 }
 
+// MTL_SHIM_PACELOG: one frame's line, times in ms. pre: from when the frame before let the game go
+// to this frame's first drawing (the engine's own work); buffer: waiting for a frame slot and a
+// window buffer; cpu: the drawing calls; gpu: the GPU's time; done and shown: from the first
+// drawing to the GPU's end and to the screen showing it; gap: from the frame shown before;
+// wait: after it was given to the screen, waiting for the next buffer (vsync). Then what the
+// frame made: pipelines, textures, texture data in KB, draws; and delay: how long frame delay held
+// the game before the frame
+static void pace_write( const __typeof__( pace.trace[0] ) *f )
+{
+	static double first, prev_shown;
+	static uint64_t prev_pipes, prev_tex, prev_bytes, prev_draws;
+
+	if( !first )
+	{
+		first = f->begun;
+		fprintf( pace_log, "frame t_s pre buffer cpu gpu done shown gap wait pipes textures tex_kb draws delay\n" );
+	}
+	fprintf( pace_log, "%llu %.3f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %llu %llu %llu %llu %.2f\n",
+		(unsigned long long)f->n, f->begun - first, f->let_go > 0.0 ? ( f->begun - f->let_go ) * 1e3 : 0.0,
+		f->buffer * 1e3, f->drawn * 1e3, f->gpu * 1e3, f->done > 0.0 ? ( f->done - f->begun ) * 1e3 : 0.0,
+		f->shown > 0.0 ? ( f->shown - f->begun ) * 1e3 : 0.0,
+		f->shown > 0.0 && prev_shown > 0.0 ? ( f->shown - prev_shown ) * 1e3 : 0.0, f->waited * 1e3,
+		(unsigned long long)( f->pipes - prev_pipes ), (unsigned long long)( f->tex_new - prev_tex ),
+		(unsigned long long)(( f->tex_bytes - prev_bytes ) / 1024 ), (unsigned long long)( f->draws - prev_draws ), f->delayed * 1e3 );
+	if( f->shown > 0.0 )
+		prev_shown = f->shown;
+	prev_pipes = f->pipes;
+	prev_tex = f->tex_new;
+	prev_bytes = f->tex_bytes;
+	prev_draws = f->draws;
+}
+
 // takes a frame slot and the target the frame draws into
 static bool begin_frame( void )
 {
@@ -1700,6 +1785,7 @@ static void flush_batch( void )
 	memcpy( dst, bidx, bidx_count * sizeof( *bidx ));
 	[enc drawIndexedPrimitives:bprim indexCount:bidx_count indexType:MTLIndexTypeUInt32 indexBuffer:ib indexBufferOffset:first * sizeof( *bidx )];
 	stats.draws++;
+	draws_made++;
 	bidx_count = 0;
 }
 
@@ -2698,6 +2784,10 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 
 	shim_log = log;
 	stats_on = getenv( "MTL_SHIM_STATS" ) != NULL;
+	if( getenv( "MTL_SHIM_PACELOG" ) && !pace_log )
+		pace_log = fopen( getenv( "MTL_SHIM_PACELOG" ), "w" );
+	if( pace_log )
+		setvbuf( pace_log, NULL, _IOLBF, 0 ); // a line a frame, kept when the game is killed
 	memset( &stats, 0, sizeof( stats ));
 
 	@autoreleasepool
@@ -2772,6 +2862,12 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 			layer.maximumDrawableCount = buffers;
 		ahead = nil;
 		ahead_taken = closing = was_visible = false;
+		frame_delayed = 0.0;
+		frame_start = -1.0;
+		pthread_mutex_lock( &pace_lock );
+		pace.refresh = 0.0;
+		pace.fd_works = 0;
+		pthread_mutex_unlock( &pace_lock );
 		if( stats_on )
 		{
 			double period = MTL_ScreenPeriod( sdl_view );
@@ -2787,8 +2883,53 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 	return 1;
 }
 
-void MTL_ShimEndFrame( int vsync )
+// see "Frame delay": with vsync, once the buffer for the next frame came, holds the game until as
+// late in the refresh as the last frames allow. Returns how long it held it
+static double frame_delay( void )
 {
+	static double fixed = -1.0; // MTL_SHIM_DELAY=ms: always that long after the refresh, for tests
+	double period = MTL_ScreenPeriod( sdl_view ), now = CACurrentMediaTime();
+	double refresh, work = 0.0, reserve, delay, wake, last;
+	uint64_t works;
+
+	if( fixed < 0.0 )
+		fixed = getenv( "MTL_SHIM_DELAY" ) ? atof( getenv( "MTL_SHIM_DELAY" )) / 1e3 : 0.0;
+
+	pthread_mutex_lock( &pace_lock );
+	pace.fd_period = period;
+	refresh = pace.refresh;
+	works = pace.fd_works;
+	for( int i = 0; i < FD_FRAMES && i < (int)works; i++ )
+		work = fmax( work, pace.fd_work[i] );
+	// back by 0.25 ms a second
+	if( pace.fd_reserve < FD_RESERVE )
+		pace.fd_reserve = FD_RESERVE;
+	else if( now - pace.fd_late_at > FD_HOLD )
+		pace.fd_reserve = fmax( FD_RESERVE, pace.fd_reserve - 0.00025 * period );
+	reserve = pace.fd_reserve;
+	pthread_mutex_unlock( &pace_lock );
+
+	frame_start = -1.0;
+	if( period <= 0.0 || refresh <= 0.0 || now < refresh )
+		return 0.0;
+	// the refresh that began last, counted on from the newest one the handlers saw
+	last = refresh + floor(( now - refresh ) / period ) * period;
+	frame_start = now - last;
+	if( works < FD_FRAMES / 4 )
+		return 0.0;
+	delay = fixed > 0.0 ? fixed : fmin( period - reserve - work, 0.75 * period );
+	wake = last + delay;
+	if( delay <= 0.0 || wake <= now )
+		return 0.0;
+	usleep( (useconds_t)(( wake - now ) * 1e6 ));
+	frame_start = delay;
+	return wake - now;
+}
+
+void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
+{
+	frame_delay_on = frame_delay_cvar != 0;
+
 	if(( vsync != 0 ) != vsync_on )
 	{
 		vsync_on = vsync != 0;
@@ -2802,6 +2943,8 @@ void MTL_ShimEndFrame( int vsync )
 
 	// what the handlers below need of this frame
 	double begun = frame_begin;
+	// from when the game was let go for it, and how long it was held before (frame delay)
+	double went = frame_let_go > 0.0 ? frame_let_go : begun, delayed = frame_delayed, start = frame_start;
 	double drawn = CACurrentMediaTime() - frame_begin - frame_waited;
 	uint64_t n = 0;
 
@@ -2814,7 +2957,8 @@ void MTL_ShimEndFrame( int vsync )
 
 	if( drawable )
 	{
-		bool timed = stats_on;
+		bool timed = stats_on || pace_log;
+		__typeof__( pace.trace[0] ) old = { 0 };
 
 		pthread_mutex_lock( &pace_lock );
 		n = ++pace.presented;
@@ -2822,14 +2966,22 @@ void MTL_ShimEndFrame( int vsync )
 		{
 			__typeof__( pace.trace[0] ) *f = &pace.trace[n % PACE_TRACE];
 
+			old = *f;
 			memset( f, 0, sizeof( *f ));
 			f->n = n;
 			f->begun = begun;
 			f->let_go = frame_let_go;
+			f->delayed = delayed;
 			f->buffer = frame_waited;
 			f->drawn = drawn;
+			f->pipes = pipes_made;
+			f->tex_new = textures_made;
+			f->tex_bytes = texture_bytes;
+			f->draws = draws_made;
 		}
 		pthread_mutex_unlock( &pace_lock );
+		if( pace_log && old.n )
+			pace_write( &old );
 		[drawable addPresentedHandler:^( id<MTLDrawable> d ) {
 			// on the clock of CACurrentMediaTime; 0 when the screen never showed the frame
 			double t = d.presentedTime, now = CACurrentMediaTime();
@@ -2837,6 +2989,23 @@ void MTL_ShimEndFrame( int vsync )
 			pthread_mutex_lock( &pace_lock );
 			if( n > pace.shown )
 				pace.shown = n;
+			if( t > 0.0 )
+			{
+				// a refresh late, with the game held for it and done within the reserve or after it
+				// (see "Frame delay"): more reserve. Not known when it was done: counted too
+				bool known = pace.fd_recent_n[n % FD_RECENT] == n;
+				double done_at = known ? start + pace.fd_recent_work[n % FD_RECENT] : 1e9;
+
+				if( delayed > 0.0 && pace.refresh > 0.0 && pace.fd_period > 0.0 && t - pace.refresh > 1.5 * pace.fd_period
+					&& done_at > pace.fd_period - pace.fd_reserve )
+				{
+					pace.fd_reserve = fmin( pace.fd_reserve + 0.001, 0.5 * pace.fd_period );
+					pace.fd_late_at = t;
+					pace.fd_late++;
+				}
+				if( t > pace.refresh )
+					pace.refresh = t;
+			}
 			if( timed && t > 0.0 )
 			{
 				if( t > pace.last_shown )
@@ -2883,11 +3052,19 @@ void MTL_ShimEndFrame( int vsync )
 	}
 
 	dispatch_semaphore_t sem = frame_sem;
-	bool timed = stats_on && n;
+	bool timed = ( stats_on || pace_log ) && n;
 	[cmd addCompletedHandler:^( id<MTLCommandBuffer> b ) {
 		double gpu = b.GPUEndTime > b.GPUStartTime ? b.GPUEndTime - b.GPUStartTime : 0.0;
 
 		gpu_ns += (uint64_t)( gpu * 1e9 );
+		if( b.GPUEndTime > went )
+		{
+			pthread_mutex_lock( &pace_lock );
+			pace.fd_work[pace.fd_works++ % FD_FRAMES] = b.GPUEndTime - went;
+			pace.fd_recent_n[n % FD_RECENT] = n;
+			pace.fd_recent_work[n % FD_RECENT] = b.GPUEndTime - went;
+			pthread_mutex_unlock( &pace_lock );
+		}
 		if( timed )
 		{
 			pthread_mutex_lock( &pace_lock );
@@ -2913,9 +3090,12 @@ void MTL_ShimEndFrame( int vsync )
 
 	// With vsync the buffer for the next frame is taken now, and this is where the game waits for
 	// the screen (see "Pacing with vsync"): the engine reads the player's input right after this,
-	// so the wait comes before the input and not between it and the picture.
+	// so the wait comes before the input and not between it and the picture. Frame delay then holds
+	// the game some more, see "Frame delay".
 	double waited = 0.0;
 
+	frame_delayed = 0.0;
+	frame_start = -1.0;
 	if( vsync_on && !closing )
 	{
 		double t0 = CACurrentMediaTime();
@@ -2927,6 +3107,9 @@ void MTL_ShimEndFrame( int vsync )
 				ahead = [layer nextDrawable];
 			}
 			ahead_taken = true;
+
+			if( frame_delay_on )
+				frame_delayed = frame_delay();
 		}
 		else
 		{
@@ -2941,7 +3124,7 @@ void MTL_ShimEndFrame( int vsync )
 		stats.wait_ahead += waited;
 	}
 
-	if( !stats_on )
+	if( !stats_on && !pace_log )
 		return;
 
 	if( n )
@@ -2951,6 +3134,8 @@ void MTL_ShimEndFrame( int vsync )
 			pace.trace[n % PACE_TRACE].waited = waited;
 		pthread_mutex_unlock( &pace_lock );
 	}
+	if( !stats_on )
+		return;
 	pace_print_slow();
 
 	if( ++stats.frames == 500 )
@@ -3005,7 +3190,7 @@ void MTL_ShimShutdown( void )
 
 	closing = true; // no buffer is taken for a frame after this one
 	if( in_frame )
-		MTL_ShimEndFrame( vsync_on );
+		MTL_ShimEndFrame( vsync_on, frame_delay_on );
 	ahead = nil;
 	ahead_taken = false;
 
