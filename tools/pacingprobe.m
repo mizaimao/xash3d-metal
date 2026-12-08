@@ -4,10 +4,11 @@
 // timings. The renderer's pacing (../src/mtl_shim.m) follows what this measured; ../README.md has
 // the numbers. Opens a window.
 //   clang -fobjc-arc -O2 -mmacosx-version-min=14.8 -o pacingprobe pacingprobe.m \
-//       -framework Cocoa -framework Metal -framework QuartzCore
+//       -framework Cocoa -framework Metal -framework QuartzCore -framework CoreVideo
 //   pacingprobe mode=<m> [cpu=<ms>] [gpu=<n>] [secs=<s>] [latency=<n>] [drawables=<2|3>]
 //               [delay=<ms>] [sync=0 fps=<cap>] [hide=<1|2|3>] [full=1] [w=<points>] [h=<points>]
-//               [x=<points>] [y=<points>]
+//               [x=<points>] [y=<points>] [flip=<ms>] [budget=<ms>] [hold=<0|1|2>] [lead=<ms>]
+//               [offset=<ms>] [at=1] [qos=1] [dump=<file>]
 // mode, with vsync (sync=1, the default):
 //   queue       the window's buffer (drawable) taken at the frame's start, drawn into, presented
 //   late        drawn into a texture of our own; the drawable taken at the end, the frame copied in
@@ -25,6 +26,18 @@
 //               otherwise the frame is drawn into a texture of our own and not shown
 //   late        always drawn into our own texture; copied to a drawable at the end when fewer than
 //               2 frames wait for the screen
+// mode=scan (no vsync): scanline sync, as RivaTuner's: one frame a refresh, each meant to reach
+//   the screen <flip> ms from a refresh (negative: before it), in the blank between two pictures,
+//   where switching pictures shows no tear. The frame starts <budget> ms before that time. With
+//   hold=1 (the default) it is drawn, the GPU finishes it, and the drawable is presented by itself
+//   <lead> ms before the time; hold=2 presents it then in a command buffer of its own; hold=0
+//   presents it with the drawing, so it shows when the GPU is done. at=1 (with hold=0) uses
+//   presentDrawable:atTime:. The refreshes come from a CVDisplayLink;
+//   offset=<ms> is how much later than its timestamps the screen takes a frame with vsync on (the
+//   presentedTime of mode=next), and moves the goal by that much.
+// Every mode with a CVDisplayLink running reports where in the refresh frames reached the screen,
+// less <offset>.
+// dump: a line a frame: start, handed over, GPU done, shown, the refresh before, the period, goal
 // mode=timer: no frames; how late the main thread wakes from sleeps of 1 and 9 ms, by the call used
 // cpu: the frame's CPU work, ms.  gpu: fragment shader loop count, sets the GPU time (it is printed).
 // delay: with wait, waitq and link, ms to sleep after the wake-up before the frame starts.
@@ -35,6 +48,8 @@
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreVideo/CoreVideo.h>
+#import <os/lock.h>
 #import <libproc.h>
 #import <mach/mach_time.h>
 #import <pthread/qos.h>
@@ -58,9 +73,14 @@ typedef struct
 	double target_p; // link: the update's targetPresentationTimestamp
 	int presented;   // given to the screen
 	int part;        // hide: 0 before, 1 while hidden, 2 after
+	double handed;   // handed over: just before the command buffer was committed
+	double done;     // the GPU finished it
+	double vbl;      // the last refresh the CVDisplayLink saw when it was handed over, and the period
+	double vper;
+	double goal;     // scan: when it should reach the screen
 } frame_t;
 
-enum { QUEUE, LATE, WAIT, WAITQ, LINK, LINKTHREAD, TIMER, NEXT };
+enum { QUEUE, LATE, WAIT, WAITQ, LINK, LINKTHREAD, TIMER, NEXT, SCAN };
 
 static frame_t F[MAXF];
 static id<MTLDevice> device;
@@ -72,6 +92,15 @@ static _Atomic int queued;
 static dispatch_semaphore_t shown_sem, update_sem;
 static int mode = QUEUE, opt_gpu = 100, opt_latency = 2, opt_drawables = 3, opt_sync = 1, opt_hide;
 static double opt_cpu = 2.0, opt_secs = 8.0, opt_delay = 0.0, opt_fps = 100.0;
+static double opt_flip = -0.5, opt_budget = 6.0, opt_lead = 0.0, opt_offset = 0.0;
+static int opt_at, opt_hold = 1, opt_qos;
+static const char *opt_dump;
+
+// the screen's refreshes, from a CVDisplayLink: its callback comes once a refresh with the time of
+// the one that just began (CVTimeStamp hostTime, the same clock as CACurrentMediaTime)
+static os_unfair_lock vbl_lock = OS_UNFAIR_LOCK_INIT;
+static double vbl_last, vbl_period;
+static int vbl_count;
 static NSString *const kLinkMode = @"PacingProbeLink";
 static mach_timebase_info_data_t tb;
 
@@ -96,6 +125,31 @@ static const char *shader_src =
 
 static uint64_t ticks( double seconds ) { return (uint64_t)( seconds * 1e9 ) * tb.denom / tb.numer; }
 static double seconds_of( uint64_t t ) { return (double)t * tb.numer / tb.denom / 1e9; }
+
+static CVReturn vbl_callback( CVDisplayLinkRef l, const CVTimeStamp *now, const CVTimeStamp *out, CVOptionFlags in_flags,
+	CVOptionFlags *out_flags, void *ctx )
+{
+	double t = seconds_of( now->hostTime );
+	double p = now->videoTimeScale ? (double)now->videoRefreshPeriod / now->videoTimeScale : 0.0;
+
+	os_unfair_lock_lock( &vbl_lock );
+	vbl_last = t;
+	if( p > 0.0 )
+		vbl_period = p;
+	vbl_count++;
+	os_unfair_lock_unlock( &vbl_lock );
+	return kCVReturnSuccess;
+}
+
+// the last refresh and the period; 0 when the link hasn't run yet
+static double vbl_read( double *period )
+{
+	os_unfair_lock_lock( &vbl_lock );
+	double t = vbl_last;
+	*period = vbl_period;
+	os_unfair_lock_unlock( &vbl_lock );
+	return t;
+}
 
 static void spin_ms( double ms )
 {
@@ -199,12 +253,18 @@ static void commit( id<MTLCommandBuffer> cmd, id<CAMetalDrawable> d, int i )
 			atomic_fetch_sub( &queued, 1 );
 			dispatch_semaphore_signal( shown_sem );
 		}];
-		[cmd presentDrawable:d];
+		if( opt_at && !opt_hold && F[i].goal > 0.0 )
+			[cmd presentDrawable:d atTime:F[i].goal];
+		else
+			[cmd presentDrawable:d];
 	}
 	[cmd addCompletedHandler:^( id<MTLCommandBuffer> b ) {
 		F[i].gpu = b.GPUEndTime - b.GPUStartTime;
 		F[i].ready = b.GPUEndTime - F[i].start;
+		F[i].done = b.GPUEndTime;
 	}];
+	F[i].handed = CACurrentMediaTime();
+	F[i].vbl = vbl_read( &F[i].vper );
 	[cmd commit];
 }
 
@@ -330,6 +390,45 @@ static void report( const char *title, int first, int n, double refresh )
 		acquire / m * 1e3, waited / m * 1e3, frame_max * 1e3 );
 	printf( "  presented handlers: %d of %d presented frames, %d of them never shown, %.2f ms after the frame showed; frames began %.1f ms (median; 5%% %.1f, 95%% %.1f) after a refresh\n",
 		handlers, presented, zero, ns ? hlate / ns * 1e3 : 0.0, pct( phase, np, 0.5 ) * 1e3, pct( phase, np, 0.05 ) * 1e3, pct( phase, np, 0.95 ) * 1e3 );
+	// where in the refresh frames reached the screen (0: as a refresh began, negative: before it),
+	// from handing them over to the screen, and with scan how far from their goal
+	{
+		static double ph[MAXF], hs[MAXF], gs[MAXF];
+		int nph = 0, nhs = 0, ngs = 0, near = 0;
+
+		for( int i = first; i < n; i++ )
+		{
+			if( F[i].shown <= 0.0 )
+				continue;
+			if( F[i].handed > 0.0 )
+				hs[nhs++] = F[i].shown - F[i].handed;
+			if( F[i].goal > 0.0 )
+				gs[ngs++] = F[i].shown - F[i].goal;
+			if( F[i].vbl > 0.0 && F[i].vper > 0.0 )
+			{
+				double p = fmod( F[i].shown - F[i].vbl - opt_offset / 1e3, F[i].vper );
+
+				if( p < 0.0 )
+					p += F[i].vper;
+				if( p > F[i].vper / 2 )
+					p -= F[i].vper;
+				ph[nph++] = p;
+				near += fabs( p ) < 0.0005;
+			}
+		}
+		qsort( ph, nph, sizeof( double ), cmp );
+		qsort( hs, nhs, sizeof( double ), cmp );
+		qsort( gs, ngs, sizeof( double ), cmp );
+		if( nph )
+			printf( "  reached the screen %.2f ms from a refresh (median; 5%% %.2f, 95%% %.2f), %d of %d within 0.5 ms of one\n",
+				pct( ph, nph, 0.5 ) * 1e3, pct( ph, nph, 0.05 ) * 1e3, pct( ph, nph, 0.95 ) * 1e3, near, nph );
+		if( nhs )
+			printf( "  from handing over to the screen: %.2f ms (median; 5%% %.2f, 95%% %.2f)\n",
+				pct( hs, nhs, 0.5 ) * 1e3, pct( hs, nhs, 0.05 ) * 1e3, pct( hs, nhs, 0.95 ) * 1e3 );
+		if( ngs )
+			printf( "  scan: on screen %.2f ms after the goal (median; 5%% %.2f, 95%% %.2f, worst %.2f)\n",
+				pct( gs, ngs, 0.5 ) * 1e3, pct( gs, ngs, 0.05 ) * 1e3, pct( gs, ngs, 0.95 ) * 1e3, pct( gs, ngs, 1.0 ) * 1e3 );
+	}
 	if( nl )
 		printf( "  link: %d updates, %d not taken in time; update to its targetTimestamp %.2f ms, to its targetPresentationTimestamp %.2f ms (%.2f refreshes); shown %.2f ms after that on average, worst %.2f ms\n",
 			updates, updates_dropped, lead_t / nl * 1e3, lead_p / nl * 1e3, lead_p / nl / T, err_p / nl * 1e3, err_p_max * 1e3 );
@@ -399,8 +498,16 @@ int main( int argc, char **argv )
 			else if( [kv[0] isEqual:@"h"] ) h = kv[1].intValue;
 			else if( [kv[0] isEqual:@"x"] ) x = kv[1].intValue;
 			else if( [kv[0] isEqual:@"y"] ) y = kv[1].intValue;
+			else if( [kv[0] isEqual:@"flip"] ) opt_flip = kv[1].doubleValue;
+			else if( [kv[0] isEqual:@"budget"] ) opt_budget = kv[1].doubleValue;
+			else if( [kv[0] isEqual:@"at"] ) opt_at = kv[1].intValue;
+			else if( [kv[0] isEqual:@"hold"] ) opt_hold = kv[1].intValue;
+			else if( [kv[0] isEqual:@"lead"] ) opt_lead = kv[1].doubleValue;
+			else if( [kv[0] isEqual:@"offset"] ) opt_offset = kv[1].doubleValue;
+			else if( [kv[0] isEqual:@"qos"] ) opt_qos = kv[1].intValue;
+			else if( [kv[0] isEqual:@"dump"] ) opt_dump = strdup( kv[1].UTF8String );
 		}
-		NSArray *names = @[ @"queue", @"late", @"wait", @"waitq", @"link", @"linkthread", @"timer", @"next" ];
+		NSArray *names = @[ @"queue", @"late", @"wait", @"waitq", @"link", @"linkthread", @"timer", @"next", @"scan" ];
 		NSUInteger mi = [names indexOfObject:mode_name];
 		if( mi == NSNotFound )
 		{
@@ -408,9 +515,11 @@ int main( int argc, char **argv )
 			return 2;
 		}
 		mode = (int)mi;
-		if( !opt_sync && mode != QUEUE && mode != LATE )
+		if( mode == SCAN )
+			opt_sync = 0;
+		if( !opt_sync && mode != QUEUE && mode != LATE && mode != SCAN )
 		{
-			fprintf( stderr, "sync=0 goes with mode=queue or mode=late\n" );
+			fprintf( stderr, "sync=0 goes with mode=queue, late or scan\n" );
 			return 2;
 		}
 
@@ -442,12 +551,23 @@ int main( int argc, char **argv )
 		if( full )
 		{
 			[win toggleFullScreen:nil];
-			for( double end = CACurrentMediaTime() + 2.5; CACurrentMediaTime() < end; )
+			// until the window is in full screen and its view covers the screen, then a little longer
+			// for the animation to end
+			for( double end = CACurrentMediaTime() + 8.0; CACurrentMediaTime() < end && !(( win.styleMask & NSWindowStyleMaskFullScreen ) &&
+				NSEqualSizes( view.bounds.size, win.screen.frame.size )); )
+			{
+				pump();
+				usleep( 10000 );
+			}
+			for( double end = CACurrentMediaTime() + 1.0; CACurrentMediaTime() < end; )
 			{
 				pump();
 				usleep( 10000 );
 			}
 		}
+		if( full && !NSEqualSizes( view.bounds.size, win.screen.frame.size ))
+			printf( "NOT FULL SCREEN: the view is %.0fx%.0f points, the screen %.0fx%.0f\n", view.bounds.size.width,
+				view.bounds.size.height, win.screen.frame.size.width, win.screen.frame.size.height );
 		CGFloat scale = win.backingScaleFactor;
 		CGSize px = CGSizeMake( view.bounds.size.width * scale, view.bounds.size.height * scale );
 		layer.contentsScale = scale;
@@ -456,8 +576,22 @@ int main( int argc, char **argv )
 		layer.maximumDrawableCount = opt_drawables;
 		double refresh = win.screen.maximumFramesPerSecond;
 
+		// the refreshes of the screen the window is on
+		CVDisplayLinkRef vbl_link = NULL;
+		if( CVDisplayLinkCreateWithActiveCGDisplays( &vbl_link ) == kCVReturnSuccess )
+		{
+			CGDirectDisplayID shown_on = [win.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+
+			CVDisplayLinkSetCurrentCGDisplay( vbl_link, shown_on );
+			CVDisplayLinkSetOutputCallback( vbl_link, vbl_callback, NULL );
+			CVDisplayLinkStart( vbl_link );
+		}
+
 		// how the system runs this program: the main thread's class, and at the end how much of its
 		// work ran on the fast cores
+		// qos=1: the main thread asks to be user-interactive, as a game's render thread may
+		if( opt_qos )
+			pthread_set_qos_class_self_np( QOS_CLASS_USER_INTERACTIVE, 0 );
 		qos_class_t qos = qos_class_self();
 		printf( "mode %s, %dx%d pixels, cpu %.1f ms, gpu loop %d, latency %d, drawables %d, delay %.1f ms%s%s; main thread %s\n", mode_name.UTF8String,
 			(int)px.width, (int)px.height, opt_cpu, opt_gpu, opt_latency, opt_drawables, opt_delay, full ? ", full screen" : "",
@@ -569,7 +703,28 @@ int main( int argc, char **argv )
 				F[i].part = part;
 
 				pump();
-				if( !opt_sync )
+				if( mode == SCAN )
+				{
+					// the first refresh whose goal leaves the frame its budget from now, and never two
+					// frames for one refresh
+					static double last_goal;
+					double per, v = vbl_read( &per ), now = CACurrentMediaTime(), goal;
+
+					if( v <= 0.0 || per <= 0.0 )
+					{
+						usleep( 16000 );
+						F[i].start = CACurrentMediaTime();
+						continue;
+					}
+					goal = v + per + ( opt_offset + opt_flip ) / 1e3;
+					while( goal - opt_budget / 1e3 < now || goal < last_goal + 0.5 * per )
+						goal += per;
+					last_goal = goal;
+					wait_for( ticks( goal - opt_budget / 1e3 ));
+					F[i].waited += CACurrentMediaTime() - now;
+					F[i].goal = goal;
+				}
+				if( !opt_sync && mode != SCAN )
 				{
 					// the frame limiter: frames at a set rate
 					t0 = CACurrentMediaTime();
@@ -625,13 +780,55 @@ int main( int argc, char **argv )
 					sleep_until( S_KEVENT_CRITICAL, mach_absolute_time() + ticks( opt_delay / 1e3 ));
 
 				F[i].start = CACurrentMediaTime();
-				if(( mode == QUEUE || mode == WAITQ ) && ( opt_sync || atomic_load( &queued ) < 2 ))
+				if(( mode == QUEUE || mode == WAITQ || mode == SCAN ) && ( opt_sync || atomic_load( &queued ) < ( mode == SCAN ? opt_drawables : 2 )))
 				{
 					t0 = CACurrentMediaTime();
 					d = [layer nextDrawable];
 					F[i].acquire += CACurrentMediaTime() - t0;
 				}
 				spin_ms( opt_cpu );
+
+				if( mode == SCAN && opt_hold )
+				{
+					// drawn and finished first; the drawable is then presented by itself at its time,
+					// so it reaches the screen when we choose, not whenever the GPU is done
+					id<MTLCommandBuffer> draw = encode( d ? d.texture : offscreen, i );
+					double hand = F[i].goal - opt_lead / 1e3;
+
+					[draw commit];
+					[draw waitUntilCompleted];
+					F[i].gpu = draw.GPUEndTime - draw.GPUStartTime;
+					F[i].ready = draw.GPUEndTime - F[i].start;
+					F[i].done = draw.GPUEndTime;
+					t0 = CACurrentMediaTime();
+					if( t0 < hand )
+						wait_for( ticks( hand ));
+					F[i].waited += CACurrentMediaTime() - t0;
+					if( d )
+					{
+						F[i].presented = 1;
+						atomic_fetch_add( &queued, 1 );
+						[d addPresentedHandler:^( id<MTLDrawable> dd ) {
+							F[i].shown = dd.presentedTime;
+							F[i].handler = CACurrentMediaTime();
+							atomic_fetch_sub( &queued, 1 );
+							dispatch_semaphore_signal( shown_sem );
+						}];
+						F[i].handed = CACurrentMediaTime();
+						F[i].vbl = vbl_read( &F[i].vper );
+						if( opt_hold == 2 )
+						{
+							// a command buffer with nothing in it but the present
+							id<MTLCommandBuffer> show = [queue commandBuffer];
+
+							[show presentDrawable:d];
+							[show commit];
+						}
+						else
+							[d present];
+					}
+					continue;
+				}
 
 				target = d ? d.texture : offscreen;
 				id<MTLCommandBuffer> cmd = encode( target, i );
@@ -674,6 +871,29 @@ int main( int argc, char **argv )
 		{
 			pump();
 			usleep( 10000 );
+		}
+		if( vbl_link )
+		{
+			CVDisplayLinkStop( vbl_link );
+			CVDisplayLinkRelease( vbl_link );
+			printf( "refresh clock: %d refreshes seen\n", vbl_count );
+		}
+		if( opt_dump )
+		{
+			FILE *f = fopen( opt_dump, "w" );
+
+			if( f )
+			{
+				// times in ms from the first frame's start; 0 when not known
+				double t0 = F[0].start;
+#define MS( x ) (( x ) > 0.0 ? (( x ) - t0 ) * 1e3 : 0.0 )
+				fprintf( f, "frame start handed done shown refresh period goal\n" );
+				for( int k = 0; k < i; k++ )
+					fprintf( f, "%d %.3f %.3f %.3f %.3f %.3f %.4f %.3f\n", k, MS( F[k].start ), MS( F[k].handed ), MS( F[k].done ),
+						MS( F[k].shown ), MS( F[k].vbl ), F[k].vper * 1e3, MS( F[k].goal ));
+#undef MS
+				fclose( f );
+			}
 		}
 		if( timeouts )
 			printf( "waits that ran out (0.1 s for the screen, 1 s for the link): %d\n", timeouts );
