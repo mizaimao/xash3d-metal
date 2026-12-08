@@ -42,7 +42,10 @@ vertex VertexOut ff_vertex( VertexIn in [[stage_in]], constant VSUniforms &u [[b
 	out.color = in.color;
 	out.tc0 = ( u.flags & 1 ) ? ( u.tex[0] * float4( in.tc0, 0.0, 1.0 )).xy : in.tc0;
 	out.tc1 = ( u.flags & 2 ) ? ( u.tex[1] * float4( in.tc1, 0.0, 1.0 )).xy : in.tc1;
-	out.fogz = abs( dot( u.eyez, p ));
+	// signed: the distance is taken per pixel, after clipping. A polygon that reaches behind the
+	// camera has corners on both sides, and their distances without the sign would give the
+	// whole polygon one distance (a wall beside the camera in Half-Life's c4a1d, under water)
+	out.fogz = dot( u.eyez, p );
 	out.point_size = u.point_size;
 	return out;
 }
@@ -109,15 +112,15 @@ fragment float4 ff_fragment( VertexOut in [[stage_in]], constant FSUniforms &u [
 
 	if( u.fog_mode )
 	{
-		float f;
+		float f, z = abs( in.fogz );
 
 		if( u.fog_mode == 1 )
-			f = ( u.fog_end - in.fogz ) / ( u.fog_end - u.fog_start );
+			f = ( u.fog_end - z ) / ( u.fog_end - u.fog_start );
 		else if( u.fog_mode == 2 )
-			f = exp( -u.fog_density * in.fogz );
+			f = exp( -u.fog_density * z );
 		else
 		{
-			float d = u.fog_density * in.fogz;
+			float d = u.fog_density * z;
 			f = exp( -d * d );
 		}
 		c.rgb = mix( u.fog_color.rgb, c.rgb, saturate( f ));
