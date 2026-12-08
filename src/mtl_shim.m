@@ -175,7 +175,7 @@ typedef struct
 typedef struct
 {
 	bool blend, alpha_test, depth_test, cull, fog, poly_offset, scissor_test, stencil_test;
-	bool tex2d[MAX_UNITS];
+	bool tex1d[MAX_UNITS], tex2d[MAX_UNITS];
 	GLenum blend_src, blend_dst;
 	GLenum depth_func;
 	bool depth_mask;
@@ -541,6 +541,7 @@ static bool *cap_ptr( GLenum cap )
 	case GL_POLYGON_OFFSET_FILL: return &gs.poly_offset;
 	case GL_SCISSOR_TEST: return &gs.scissor_test;
 	case GL_STENCIL_TEST: return &gs.stencil_test;
+	case GL_TEXTURE_1D: return &gs.tex1d[active_unit];
 	case GL_TEXTURE_2D: return &gs.tex2d[active_unit];
 	}
 	return NULL; // the rest makes no difference here
@@ -936,9 +937,15 @@ static GLboolean gl_IsTexture( GLuint name )
 	return get_texture( name, false ) != NULL;
 }
 
+// 1D textures are 2D textures one texel high, a texture unit has one binding for both
+static bool texture_target( GLenum target )
+{
+	return target == GL_TEXTURE_2D || target == GL_TEXTURE_1D;
+}
+
 static void gl_BindTexture( GLenum target, GLuint name )
 {
-	if( target != GL_TEXTURE_2D )
+	if( !texture_target( target ))
 		return; // other kinds aren't offered
 
 	get_texture( name, true );
@@ -949,7 +956,7 @@ static void tex_parameter( GLenum target, GLenum pname, float v )
 {
 	mtex_t *t;
 
-	if( target != GL_TEXTURE_2D )
+	if( !texture_target( target ))
 		return;
 
 	t = bound_texture();
@@ -1213,6 +1220,22 @@ static void gl_TexSubImage2D( GLenum target, GLint level, GLint x, GLint y, GLsi
 	else
 		LOG( "glTexSubImage2D: can't read format 0x%x type 0x%x\n", format, type );
 	free( rgba );
+}
+
+// ref_gl makes a texture one texel high a 1D texture (a model skin in Half-Life's c1a2 is one):
+// it's a 2D texture here, as in ref/gl/gnm_shim
+static void gl_TexImage1D( GLenum target, GLint level, GLint internalformat, GLsizei w, GLint border,
+	GLenum format, GLenum type, const GLvoid *pixels )
+{
+	if( target == GL_TEXTURE_1D )
+		gl_TexImage2D( GL_TEXTURE_2D, level, internalformat, w, 1, border, format, type, pixels );
+}
+
+static void gl_TexSubImage1D( GLenum target, GLint level, GLint x, GLsizei w, GLenum format, GLenum type,
+	const GLvoid *pixels )
+{
+	if( target == GL_TEXTURE_1D )
+		gl_TexSubImage2D( GL_TEXTURE_2D, level, x, 0, w, 1, format, type, pixels );
 }
 
 static MTLSamplerAddressMode address_mode( GLenum wrap )
@@ -1823,7 +1846,7 @@ static void apply_state( void )
 	memset( &fu, 0, sizeof( fu ));
 	for( int u = 0; u < MAX_UNITS; u++ )
 	{
-		mtex_t *t = gs.tex2d[u] ? get_texture( gs.bound[u], false ) : NULL;
+		mtex_t *t = gs.tex2d[u] || gs.tex1d[u] ? get_texture( gs.bound[u], false ) : NULL;
 		id<MTLTexture> tex = white;
 		id<MTLSamplerState> smp = white_sampler;
 
@@ -2537,10 +2560,12 @@ static const struct
 	PROC( "glTexEnvfv", gl_TexEnvfv ),
 	PROC( "glTexEnvi", gl_TexEnvi ),
 	PROC( "glTexGeni", gl_TexGeni ),
+	PROC( "glTexImage1D", gl_TexImage1D ),
 	PROC( "glTexImage2D", gl_TexImage2D ),
 	PROC( "glTexParameterf", gl_TexParameterf ),
 	PROC( "glTexParameterfv", gl_TexParameterfv ),
 	PROC( "glTexParameteri", gl_TexParameteri ),
+	PROC( "glTexSubImage1D", gl_TexSubImage1D ),
 	PROC( "glTexSubImage2D", gl_TexSubImage2D ),
 	PROC( "glTranslatef", gl_Translatef ),
 	PROC( "glVertex2f", gl_Vertex2f ),
