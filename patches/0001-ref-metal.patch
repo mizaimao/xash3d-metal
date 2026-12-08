@@ -1,0 +1,152 @@
+diff --git a/ref/gl/gl_local.h b/ref/gl/gl_local.h
+index 1a9b4392..1852f032 100644
+--- a/ref/gl/gl_local.h
++++ b/ref/gl/gl_local.h
+@@ -41,6 +41,9 @@ void VGL_ShimEndFrame( void );
+ #if XASH_PS4
+ #include "gnm_shim/gnm_shim.h"
+ #endif
++#if XASH_METAL
++#include "mtl_shim.h"
++#endif
+ 
+ #ifndef offsetof
+ #ifdef __GNUC__
+diff --git a/ref/gl/gl_opengl.c b/ref/gl/gl_opengl.c
+index 91631823..aab12b8e 100644
+--- a/ref/gl/gl_opengl.c
++++ b/ref/gl/gl_opengl.c
+@@ -635,6 +635,9 @@ void GAME_EXPORT *GL_GetProcAddress( const char *name )
+ #if XASH_PS4
+ 	// OpenGL is implemented by the renderer itself, the engine only has the device
+ 	return GNM_ShimGetProcAddress( name );
++#elif XASH_METAL
++	// the same with Metal, see ref/metal/mtl_shim.m
++	return MTL_ShimGetProcAddress( name );
+ #else
+ 	return gEngfuncs.GL_GetProcAddress( name );
+ #endif
+@@ -1090,6 +1093,9 @@ static void GL_InitExtensionsBigGL( void )
+ #elif XASH_PS4
+ 	// gnm_shim implements only GL1.1 functions that are used
+ 	GL_SetExtension( GL_OPENGL_110, true );
++#elif XASH_METAL
++	// mtl_shim implements only GL1.1 functions that are used
++	GL_SetExtension( GL_OPENGL_110, true );
+ #endif
+ #if !XASH_GLES && !XASH_GL_STATIC
+ 	if( gEngfuncs.Sys_CheckParm( "-gl2shim" ))
+@@ -1330,6 +1336,26 @@ static void GL_RemoveCommands( void )
+ 	gEngfuncs.Cmd_RemoveCommand( "timerefresh" );
+ }
+ 
++#if XASH_METAL
++/*
++===============
++GL_InitMetal
++
++what the engine does for an OpenGL window after making it
++===============
++*/
++static qboolean GL_InitMetal( void )
++{
++	void *window = NULL;
++
++	if( gEngfuncs.R_GetWindowHandle( &window, REF_WINDOW_TYPE_SDL2 ) != REF_WINDOW_TYPE_SDL2 || !MTL_ShimInit( window, gEngfuncs.Con_Printf ))
++		return false;
++
++	GL_InitExtensions();
++	return true;
++}
++#endif
++
+ /*
+ ===============
+ R_Init
+@@ -1348,7 +1374,12 @@ qboolean R_Init( void )
+ 	r_temppool = Mem_AllocPool( "Render Zone" );
+ 
+ 	// create the window and set up the context
++#if XASH_METAL
++	// a window without OpenGL, Metal draws into it; if that fails the engine takes the next renderer
++	if( !gEngfuncs.R_Init_Video( REF_SOFTWARE ) || !GL_InitMetal( ))
++#else
+ 	if( !gEngfuncs.R_Init_Video( REF_GL )) // request GL context
++#endif
+ 	{
+ 		GL_RemoveCommands();
+ 		gEngfuncs.R_Free_Video();
+@@ -1405,6 +1436,9 @@ void R_Shutdown( void )
+ #if XASH_PS4
+ 	GNM_ShimShutdown();
+ #endif
++#if XASH_METAL
++	MTL_ShimShutdown();
++#endif
+ 
+ 	// shut down OS specific OpenGL stuff like contexts, etc.
+ 	gEngfuncs.R_Free_Video();
+@@ -1629,6 +1663,18 @@ void GL_OnContextCreated( void )
+ 		gEngfuncs.Host_Error( "%s: can't initialize OpenGL over GNM\n", __func__ );
+ #endif
+ 
++#if XASH_METAL
++	// no OpenGL context to ask: what mtl_shim.m draws into
++	(void)colorBits;
++	glConfig.color_bits = 24;
++	glConfig.alpha_bits = 8;
++	glConfig.depth_bits = 24;
++	glConfig.stencil_bits = 8;
++	glState.stencilEnabled = true;
++	glConfig.msaasamples = 0;
++	glConfig.version_major = 1;
++	glConfig.version_minor = 1;
++#else
+ 	gEngfuncs.GL_GetAttribute( REF_GL_RED_SIZE, &colorBits[0] );
+ 	gEngfuncs.GL_GetAttribute( REF_GL_GREEN_SIZE, &colorBits[1] );
+ 	gEngfuncs.GL_GetAttribute( REF_GL_BLUE_SIZE, &colorBits[2] );
+@@ -1642,6 +1688,7 @@ void GL_OnContextCreated( void )
+ 	gEngfuncs.GL_GetAttribute( REF_GL_MULTISAMPLESAMPLES, &glConfig.msaasamples );
+ 	gEngfuncs.GL_GetAttribute( REF_GL_CONTEXT_MAJOR_VERSION, &glConfig.version_major );
+ 	gEngfuncs.GL_GetAttribute( REF_GL_CONTEXT_MINOR_VERSION, &glConfig.version_minor );
++#endif
+ 
+ #if XASH_WES
+ 	wes_init( "" );
+diff --git a/ref/gl/gl_rmain.c b/ref/gl/gl_rmain.c
+index 37845a20..d0aff2f9 100644
+--- a/ref/gl/gl_rmain.c
++++ b/ref/gl/gl_rmain.c
+@@ -1175,7 +1175,11 @@ void R_EndFrame( void )
+ #if XASH_WIN32
+ 	R_NudgePresent();
+ #endif
++#if XASH_METAL
++	MTL_ShimEndFrame( gl_vsync->value );
++#else
+ 	gEngfuncs.GL_SwapBuffers();
++#endif
+ }
+ 
+ /*
+diff --git a/wscript b/wscript
+index 53f7a6d7..d0ebf5dd 100644
+--- a/wscript
++++ b/wscript
+@@ -123,6 +123,8 @@ def register_define(self, conf):
+ 	Subproject('ref/gl',                lambda x: x.env.CLIENT and (x.env.GL or x.env.NANOGL or x.env.GLWES or x.env.GL4ES or x.env.GLES3COMPAT)),
+ 	Subproject('ref/soft',              lambda x: x.env.CLIENT and x.env.SOFT),
+ 	Subproject('ref/null',              lambda x: x.env.CLIENT and x.env.NULL),
++	# xash3d-metal: ref_gl's drawing code over Metal, in ref/metal
++	Subproject('ref/metal',             lambda x: x.env.CLIENT and x.env.METAL),
+ 	Subproject('3rdparty/bzip2',        lambda x: x.env.CLIENT and not x.env.HAVE_SYSTEM_BZ2),
+ 	Subproject('3rdparty/mpg123',       lambda x: x.env.CLIENT and not x.env.HAVE_SYSTEM_MPG123),
+ 	Subproject('3rdparty/mbedtls'),
+@@ -168,6 +170,7 @@ def register_define(self, conf):
+ 	RefDll('gl4es', False),
+ 	RefDll('gles3compat', False, 'GLES3COMPAT'),
+ 	RefDll('null', False),
++	RefDll('metal', False, all_renderers = False),
+ ]
+ 
+ def options(opt):

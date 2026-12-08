@@ -1,0 +1,85 @@
+diff --git a/engine/client/dll_int/ref_common.c b/engine/client/dll_int/ref_common.c
+index 8ea38dc5..a99e7d52 100644
+--- a/engine/client/dll_int/ref_common.c
++++ b/engine/client/dll_int/ref_common.c
+@@ -692,6 +692,10 @@ static void R_CollectRendererNames( void )
+ 	// ordering is important!
+ 	static const char *short_names[] =
+ 	{
++		// xash3d-metal: the Metal renderer (ref/metal) first: the default, and the first in the menu's list
++#if XASH_REF_METAL_ENABLED
++		"metal",
++#endif
+ #if XASH_REF_GL_ENABLED
+ 		"gl",
+ #endif
+@@ -715,6 +719,9 @@ static void R_CollectRendererNames( void )
+ 	// ordering is important here too!
+ 	static const char *long_names[ARRAYSIZE( short_names )] =
+ 	{
++#if XASH_REF_METAL_ENABLED
++		"Metal",
++#endif
+ #if XASH_REF_GL_ENABLED
+ 		"OpenGL",
+ #endif
+@@ -847,6 +854,23 @@ qboolean R_Init( void )
+ 		return false;
+ 	}
+ 
++	// xash3d-metal: the renderer saved as the player's choice (Options, Video) couldn't start and
++	// another one runs. The engine says nothing then, so a broken Metal renderer would pass for
++	// OpenGL having been chosen: say it. With -ref the engine has a box of its own.
++	if( requested_cvar[0] && Q_stricmp( requested_cvar, r_refdll_loaded.string ))
++	{
++		const char *failed = requested_cvar, *running = r_refdll_loaded.string;
++
++		for( int i = 0; i < ref.num_renderers; i++ )
++		{
++			if( !Q_stricmp( ref.short_names[i], requested_cvar ))
++				failed = ref.long_names[i];
++			if( !Q_stricmp( ref.short_names[i], r_refdll_loaded.string ))
++				running = ref.long_names[i];
++		}
++		Sys_Warn( "The %s renderer couldn't start, so the game runs with %s now.\nTo try %s again, choose it in Options, Video.", failed, running, failed );
++	}
++
+ 	SCR_Init();
+ 
+ 	return true;
+diff --git a/engine/common/host.c b/engine/common/host.c
+index 58101956..18270705 100644
+--- a/engine/common/host.c
++++ b/engine/common/host.c
+@@ -421,6 +421,21 @@ static void Host_ChangeGame_f( void )
+ 	}
+ }
+ 
++/*
++=================
++Host_Restart_f
++
++xash3d-metal: start the engine again with the same game, the way "game" starts it with another.
++The renderer library is only loaded when the engine starts, so the menu runs this after another
++renderer was chosen in its video options. The original GoldSrc
++exits and restarts there too.
++=================
++*/
++static void Host_Restart_f( void )
++{
++	Host_NewInstance( GI->gamefolder, "restart for another renderer" );
++}
++
+ /*
+ =================
+ Host_RegisterDecal
+@@ -1364,6 +1379,9 @@ int EXPORT Host_Main( int argc, char **argv, const char *progname, int bChangeGa
+ 	{
+ 		Cvar_Get( "host_allow_changegame", "0", FCVAR_READ_ONLY, "allows to change games" );
+ 	}
++	// xash3d-metal: see Host_Restart_f. It needs no launcher that can change games
++	if( Sys_CanRestart( ))
++		Cmd_AddRestrictedCommand( "host_restart", Host_Restart_f, "start the engine again with the same game" );
+ 
+ 	SV_Init();
+ 	CL_Init();

@@ -1,0 +1,132 @@
+diff --git a/engine/common/host.c b/engine/common/host.c
+index 8137ebeb..58101956 100644
+--- a/engine/common/host.c
++++ b/engine/common/host.c
+@@ -24,6 +24,11 @@ GNU General Public License for more details.
+ #if XASH_EMSCRIPTEN
+ #include <emscripten/emscripten.h>
+ #endif
++#if XASH_APPLE && !XASH_IOS // xash3d-metal: Host_PreciseSleep
++#include <errno.h>
++#include <mach/mach_time.h>
++#include <sys/event.h>
++#endif
+ #include "common.h"
+ #include "base_cmd.h"
+ #include "client.h"
+@@ -540,6 +545,56 @@ static double Host_CalcFPS( void )
+ 	return fps;
+ }
+ 
++#if XASH_APPLE && !XASH_IOS
++/*
++==================
++Host_PreciseSleep
++
++xash3d-metal: sleeps for the given time. macOS ends an ordinary sleep (nanosleep, mach_wait_until)
++late on purpose, later the longer the sleep, so the CPU wakes less often (timer coalescing): in a
++program started from Finder a 9 ms sleep ended 1.9 ms late, and 3.1 ms late in one started from a
++shell (M1 Max, macOS 26.7; xash3d-metal tools/pacingprobe.m mode=timer). A kqueue timer
++marked NOTE_CRITICAL isn't put off: the same sleep ended 0.04 ms late, and within 0.3 ms in 99 of
++100. The present thread in Apple's game porting toolkit paces its frames with this timer
++(apple/game-porting-toolkit, game-porting-skills/skills/using-metalfx-frame-interpolation/
++references/present-thread.md), and libdispatch's DISPATCH_TIMER_STRICT sets the same mark.
++==================
++*/
++static void Host_PreciseSleep( double seconds )
++{
++	static int kq = -1;
++	static mach_timebase_info_data_t tb;
++
++	if( seconds <= 0.0 )
++		return;
++
++	if( !tb.denom )
++	{
++		mach_timebase_info( &tb );
++		kq = kqueue();
++	}
++
++	if( kq >= 0 )
++	{
++		uint64_t deadline = mach_absolute_time() + (uint64_t)( seconds * 1e9 ) * tb.denom / tb.numer;
++		struct timespec limit = { (time_t)seconds + 1, 0 }; // should the timer never come
++		struct kevent64_s ev, out;
++
++		// a timer for a time on the mach_absolute_time clock, used once, with no leeway
++		EV_SET64( &ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT | EV_ENABLE,
++			NOTE_CRITICAL | NOTE_LEEWAY | NOTE_MACHTIME | NOTE_ABSOLUTE, deadline, 0, 0, 0 );
++		int n = kevent64( kq, &ev, 1, &out, 1, 0, &limit );
++
++		// the timer came, the limit passed or a signal ended the wait. A timer the kernel couldn't
++		// set up comes back as an event with EV_ERROR and no wait: that one sleeps below
++		if( n == 0 || ( n > 0 && !FBitSet( out.flags, EV_ERROR )) || ( n < 0 && errno == EINTR ))
++			return;
++	}
++
++	Platform_NanoSleep( (int)( Q_min( seconds, 0.1 ) * 1e9 )); // no timer: an ordinary sleep
++}
++#endif // XASH_APPLE && !XASH_IOS
++
+ static qboolean Host_Autosleep( double dt, double scale )
+ {
+ 	double targetframetime;
+@@ -562,6 +617,45 @@ static qboolean Host_Autosleep( double dt, double scale )
+ 		if( dt < targetframetime * scale )
+ 			return false;
+ 	}
++#if XASH_APPLE && !XASH_IOS
++	else if( !Host_IsDedicated( ))
++	{
++		// xash3d-metal: a timetable and one sleep. Each frame is due a frame time after the one
++		// before it was due (after now, once a whole frame time late), and the wait for it is a
++		// single sleep. DXVK's frame limiter (FpsLimiter::delay), SDL3's main loop
++		// (SDL_sysmain_callbacks.c) and Godot (OS::add_frame_delay) keep such a timetable, so a
++		// sleep that ends late costs no frame rate; one long sleep and no loop on the clock is
++		// what Apple asks for (Technical Note TN2169: "Don't spin loop!"). The code below, which
++		// other systems and the dedicated server keep, starts each frame a frame time after the
++		// last one started: it sleeps 100 usec at a time for a frame time less twice the last
++		// frame's work, and checks the clock in a loop for the rest, about one frame's work.
++		// Measured at 100 fps without vsync (M1 Max, macOS 26.7,
++		// a Counter-Strike demo, xash3d-metal tools/proccost.c): that loop made about 2,800 passes
++		// a frame on a fast core, 0.55 W of CPU and 6,400 wakeups a second; this takes 0.08 to
++		// 0.11 W and 100 wakeups, at the same 100.0 fps. Frames start 10 ms apart to within
++		// 0.1 ms (standard deviation; 0.01 ms with the loop, 0.9 ms with this timetable and an
++		// ordinary sleep in place of Host_PreciseSleep). Two frames can start less than a frame
++		// time apart, by a sleep's lateness or to make up for a late frame, which the code below
++		// never allows: at 100 fps a command can then carry 9 or 11 msec where that code gives
++		// 10 (CL_CreateCmd keeps the sum right).
++		static double due; // when the next frame is due, on Platform_DoubleTime's clock
++		double now = Platform_DoubleTime();
++
++		// not in front or minimized (sleep is 20 then): no more than a frame every 2 ms, which
++		// is what one sleep of the code below comes to. Nothing else holds the loop back while
++		// nothing is drawn
++		targetframetime = Q_max( targetframetime, sleep * 0.0001 );
++
++		if( now < due )
++		{
++			if( due - now > targetframetime )
++				due = now + targetframetime; // the limit was raised
++			Host_PreciseSleep( due - now );
++			return false;
++		}
++		due = ( now - due < targetframetime ? due : now ) + targetframetime;
++	}
++#endif
+ 	else
+ 	{
+ 		static double timewindow; // allocate a time window for sleeps
+@@ -663,9 +757,9 @@ void Host_Frame( double time )
+ 		return;
+ 
+ 	// xash3d-metal: the events from the OS once a frame, just before it, instead of on every pass of
+-	// the wait between frames (Host_RunFrame did that). The wait passes every 100 usec, and on
+-	// macOS 27 each check costs AppKit real work: a profile on an M5 Air found the main thread in
+-	// these checks 65% of the time.
++	// the wait between frames (Host_RunFrame did that). The engine's own wait passes every 100
++	// usec, and on macOS 27 each check costs AppKit real work: a profile on an M5 Air found the
++	// main thread in these checks 65% of the time.
+ #if !XASH_DEDICATED
+ 	Platform_RunEvents();
+ 	VID_UpdateWindowInsets();

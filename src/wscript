@@ -1,0 +1,50 @@
+#! /usr/bin/env python
+# encoding: utf-8
+# xash3d-metal: ref_gl's drawing code over Metal, see mtl_shim.m
+# build.sh copies this folder to ref/metal in the engine's source
+
+from waflib import TaskGen
+
+def options(opt):
+	pass
+
+def configure(conf):
+	pass
+
+@TaskGen.extension('.m')
+def objc_hook(self, node):
+	# clang compiles a .m file as Objective-C by its name
+	return self.create_compiled_task('c', node)
+
+def embed_shaders(task):
+	out = ['// generated from mtl_shaders.metal by ref/metal/wscript', 'const char mtl_shader_source[] =']
+	for line in task.inputs[0].read().split('\n'):
+		out.append('\t"%s\\n"' % line.replace('\\', '\\\\').replace('"', '\\"'))
+	out.append(';')
+	task.outputs[0].write('\n'.join(out) + '\n')
+
+def build(bld):
+	gl = bld.path.parent.find_dir('gl')
+
+	shaders = bld.path.get_bld().make_node('mtl_shaders.c')
+	bld(rule = embed_shaders, source = 'mtl_shaders.metal', target = shaders, name = 'mtl-shaders')
+
+	bld.stlib(source = ['mtl_shim.m', 'mtl_screen.m', shaders],
+		target = 'mtl_shim',
+		features = 'c',
+		includes = ['.', '../gl'],
+		cflags = ['-fobjc-arc', '-Wno-unused-parameter'],
+		use = ['mtl-shaders', 'engine_includes', 'sdk_includes', 'public'],
+		install_path = None)
+
+	# ref_gl's own sources with XASH_METAL, see patches/xash3d-fwgs/05-ref-metal.patch; idx keeps
+	# their objects apart from ref_gl's
+	bld.shlib(source = gl.ant_glob(['*.c', 'gl2_shim/*.c']),
+		target = 'ref_metal',
+		idx = 100,
+		includes = ['.', '../gl'],
+		features = 'format',
+		use = ['ref_common', 'engine_includes', 'werror', 'yy_thunks', 'public', 'M', 'mtl_shim'],
+		defines = ['REF_DLL=1', 'XASH_METAL=1'],
+		linkflags = ['-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'Foundation', '-framework', 'AppKit'],
+		install_path = bld.env.LIBDIR)
