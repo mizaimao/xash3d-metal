@@ -30,7 +30,6 @@ GNU General Public License for more details.
 #include <simd/simd.h>
 #include <stdatomic.h>
 #include <limits.h>
-#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -44,10 +43,11 @@ GNU General Public License for more details.
 #include "mtl_shim.h"
 // mtl_shaders.metal, made into a string by wscript
 extern const char mtl_shader_source[];
-// mtl_screen.m: the refresh period of the screen the view's window is on, 0 when it is on none
-extern double MTL_ScreenPeriod( void *view );
-extern int MTL_WindowVisible( void *view );
-extern int MTL_MoveToNextScreen( void *view );
+// mtl_screen.m, window: the NSWindow the layer is in. The refresh period of the screen it is on, 0
+// when it is on none
+extern double MTL_ScreenPeriod( void *window );
+extern int MTL_WindowVisible( void *window );
+extern int MTL_MoveToNextScreen( void *window );
 
 #ifndef GL_MIRRORED_REPEAT
 #define GL_MIRRORED_REPEAT 0x8370
@@ -388,7 +388,7 @@ static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static CAMetalLayer *layer;
 static int want_w, want_h;       // the engine's render size, see MTL_ShimSetSize
-static void *sdl_view;
+static void *nswindow;           // the layer's window, for mtl_screen.m
 static id<MTLFunction> ff_vs, ff_fs, clear_vs, clear_fs;
 static MTLVertexDescriptor *vdesc;
 static id<MTLTexture> white;
@@ -1603,8 +1603,8 @@ Pacing (see pace above)
 
 ==============================================================================
 */
-// makes the window's buffers the engine's render size, see MTL_ShimSetSize. SDL sets them to the
-// window's pixels when it changes size
+// makes the window's buffers the engine's render size, see MTL_ShimSetSize. The engine's SDL view
+// sets them to the window's pixels when it changes size
 static void set_size( void )
 {
 	if( layer && want_w > 0 && want_h > 0 && ( layer.drawableSize.width != want_w || layer.drawableSize.height != want_h ))
@@ -1641,7 +1641,7 @@ static int pace_waiting( void )
 // whether the window takes frames now, see "Pacing with vsync"
 static bool window_shows( void )
 {
-	if( MTL_WindowVisible( sdl_view ))
+	if( MTL_WindowVisible( nswindow ))
 		was_visible = true;
 	else if( was_visible )
 		return false;
@@ -1751,8 +1751,8 @@ static bool begin_frame( void )
 		ahead = nil;
 		ahead_taken = false;
 		// A buffer keeps the size it was taken with. The window may have changed size since
-		// (SDL sets the layer's when the engine reads the events, after MTL_ShimEndFrame):
-		// then this frame takes a new one, as it would without vsync
+		// (the engine's SDL view sets the layer's when the engine reads the events, after
+		// MTL_ShimEndFrame): then this frame takes a new one, as it would without vsync
 		if( drawable && ( drawable.texture.width != (NSUInteger)size.width || drawable.texture.height != (NSUInteger)size.height ))
 			drawable = nil;
 		else
@@ -2842,11 +2842,15 @@ static bool make_shaders( void )
 	id<MTLLibrary> lib;
 	MTLCompileOptions *opts = [MTLCompileOptions new];
 
-	// as close to OpenGL's results as it gets
+	// as close to OpenGL's results as it gets; mathMode is in the macOS 15 SDK and newer
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
 	if( @available( macOS 15.0, * ))
 		opts.mathMode = MTLMathModeSafe;
 	else
 		opts.fastMathEnabled = NO;
+#else
+	opts.fastMathEnabled = NO;
+#endif
 	lib = [device newLibraryWithSource:@( mtl_shader_source ) options:opts error:&err];
 	if( !lib )
 	{
@@ -2879,11 +2883,8 @@ static bool make_shaders( void )
 	return true;
 }
 
-int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
+int MTL_ShimInit( void *metal_layer, void *window, void (*log)( const char *fmt, ... ))
 {
-	void *(*create_view)( void * ) = (void *(*)( void * ))dlsym( RTLD_DEFAULT, "SDL_Metal_CreateView" );
-	void *(*get_layer)( void * ) = (void *(*)( void * ))dlsym( RTLD_DEFAULT, "SDL_Metal_GetLayer" );
-
 	shim_log = log;
 	stats_on = getenv( "MTL_SHIM_STATS" ) != NULL;
 	// MTL_SHIM_WAITING=n, for tests: without vsync, a frame is drawn for the screen while fewer than n
@@ -2901,12 +2902,6 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 
 	@autoreleasepool
 	{
-		if( !create_view || !get_layer )
-		{
-			LOG( "SDL has no Metal views\n" );
-			return 0;
-		}
-
 		device = MTLCreateSystemDefaultDevice();
 		if( !device )
 		{
@@ -2914,14 +2909,9 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 			return 0;
 		}
 
-		sdl_view = create_view( window );
-		if( !sdl_view )
-		{
-			LOG( "can't make a Metal view in the window\n" );
-			return 0;
-		}
-
-		layer = (__bridge CAMetalLayer *)get_layer( sdl_view );
+		// the engine made the layer and its window (REF_METAL) and keeps them
+		nswindow = window;
+		layer = (__bridge CAMetalLayer *)metal_layer;
 		layer.device = device;
 		layer.pixelFormat = COLOR_FORMAT;
 		layer.framebufferOnly = NO; // glReadPixels copies from it
@@ -2981,7 +2971,7 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 		pthread_mutex_unlock( &pace_lock );
 		if( stats_on )
 		{
-			double period = MTL_ScreenPeriod( sdl_view );
+			double period = MTL_ScreenPeriod( nswindow );
 
 			pthread_mutex_lock( &pace_lock );
 			pace.period = period;
@@ -2999,7 +2989,7 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 static double frame_delay( void )
 {
 	static double fixed = -1.0; // MTL_SHIM_DELAY=ms: always that long after the refresh, for tests
-	double period = MTL_ScreenPeriod( sdl_view ), now = CACurrentMediaTime();
+	double period = MTL_ScreenPeriod( nswindow ), now = CACurrentMediaTime();
 	double refresh, work = 0.0, reserve, delay, wake, last;
 	uint64_t works;
 
@@ -3051,11 +3041,11 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 {
 	frame_delay_on = frame_delay_cvar != 0;
 
-	if( move_at > 0.0 && CACurrentMediaTime() >= move_at && sdl_view )
+	if( move_at > 0.0 && CACurrentMediaTime() >= move_at && nswindow )
 	{
 		move_at = 0.0;
 		LOG( "MTL_SHIM_MOVE: %s the window to the next screen, %d frames waiting for the screen\n",
-			MTL_MoveToNextScreen( sdl_view ) ? "moved" : "couldn't move", pace_waiting() );
+			MTL_MoveToNextScreen( nswindow ) ? "moved" : "couldn't move", pace_waiting() );
 	}
 
 	if(( vsync != 0 ) != vsync_on )
@@ -3246,7 +3236,7 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 		{
 			// no part of the window is on a screen: there is no buffer to wait for, and the
 			// game keeps about the rate it had
-			double period = MTL_ScreenPeriod( sdl_view );
+			double period = MTL_ScreenPeriod( nswindow );
 
 			usleep( (useconds_t)(( period > 0.0 ? period : 1.0 / 60 ) * 1e6 ));
 		}
@@ -3273,7 +3263,7 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 	{
 		double now = CACurrentMediaTime(), frames = (double)stats.frames;
 		// the screen the window is on now, for the count of refreshes without a new frame
-		double period = MTL_ScreenPeriod( sdl_view );
+		double period = MTL_ScreenPeriod( nswindow );
 
 		pthread_mutex_lock( &pace_lock );
 		double shown = (double)pace.s_frames, delay = pace.s_delay, handler = pace.s_handler, gap = pace.s_gap;
@@ -3315,8 +3305,6 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 
 void MTL_ShimShutdown( void )
 {
-	void (*destroy_view)( void * ) = (void (*)( void * ))dlsym( RTLD_DEFAULT, "SDL_Metal_DestroyView" );
-
 	if( !device )
 		return;
 
@@ -3366,10 +3354,8 @@ void MTL_ShimShutdown( void )
 	ff_vs = ff_fs = clear_vs = clear_fs = nil;
 	vdesc = nil;
 	queue = nil;
-	layer = nil;
-	if( sdl_view && destroy_view )
-		destroy_view( sdl_view );
-	sdl_view = NULL;
+	layer = nil; // the engine's, it lets go of it with the window
+	nswindow = NULL;
 	device = nil;
 	frame_sem = nil;
 

@@ -32,7 +32,8 @@ All four are against FWGS
 [12203a90](https://github.com/FWGS/xash3d-fwgs/commit/12203a90b8e913bc354cb4785c4c87af8f4b5f8f).
 
 - `0001-ref-metal.patch` adds `ref/metal` to the build (`--enable-metal`) and the hooks ref_gl
-  needs for it.
+  needs for it. The engine makes the window's Metal layer, as it makes an OpenGL context for
+  ref_gl (`REF_METAL`), and the renderer takes it with `R_GetWindowHandle`.
 - `0002-events-once-a-frame.patch` polls for OS events once per frame. The engine used to poll on
   every pass of its wait between frames, every 100 microseconds, and on macOS 27 each poll does
   real work in AppKit. A profile had the main thread spending 65% of its time there.

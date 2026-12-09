@@ -17,9 +17,10 @@ GNU General Public License for more details.
 
 // included by ref_gl code, so no Objective-C here
 
-// window: the engine's SDL_Window, from R_GetWindowHandle( REF_WINDOW_TYPE_SDL2 )
+// layer: the CAMetalLayer the engine made for REF_METAL, R_GetWindowHandle( REF_WINDOW_TYPE_METAL )
+// window: its NSWindow, R_GetWindowHandle( REF_WINDOW_TYPE_MACOS )
 // log: the engine's console print
-int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ));
+int MTL_ShimInit( void *layer, void *window, void (*log)( const char *fmt, ... ));
 // finishes the frame and shows it; vsync: wait for the display; frame_delay: with vsync, let the
 // game go as late as its frames allow (gl_frame_delay, see "Frame delay" in mtl_shim.m)
 // the engine's render size, before each MTL_ShimEndFrame: the window's buffers are made that size

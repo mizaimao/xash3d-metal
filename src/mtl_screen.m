@@ -1,5 +1,5 @@
 /*
-mtl_screen.m - what AppKit knows of the window a view is in, for mtl_shim.m
+mtl_screen.m - what AppKit knows of the window the layer is in, for mtl_shim.m
 xash3d-metal
 
 This program is free software: you can redistribute it and/or modify
@@ -17,28 +17,33 @@ GNU General Public License for more details.
 // (gl_export.h).
 #import <AppKit/AppKit.h>
 
-// view: the NSView SDL made for Metal. Returns the refresh period in seconds of the screen its
-// window is on, 0 when it is on none. Main thread only.
-double MTL_ScreenPeriod( void *view )
+// window: the NSWindow the engine made for Metal. Returns the refresh period in seconds of the
+// screen it is on, 0 when it is on none or macOS can't tell (before macOS 12). Main thread only.
+double MTL_ScreenPeriod( void *window )
 {
-	NSInteger fps = ((__bridge NSView *)view ).window.screen.maximumFramesPerSecond;
+	NSInteger fps = 0;
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 120000
+	if( @available( macOS 12.0, * ))
+		fps = ((__bridge NSWindow *)window ).screen.maximumFramesPerSecond;
+#endif
 
 	return fps > 0 ? 1.0 / fps : 0.0;
 }
 
 
-// Whether a part of the view's window is on a screen now: not when it is minimized, hidden, on
-// another Space or fully covered. Main thread only.
-int MTL_WindowVisible( void *view )
+// Whether a part of the window is on a screen now: not when it is minimized, hidden, on another
+// Space or fully covered. Main thread only.
+int MTL_WindowVisible( void *window )
 {
-	return (((__bridge NSView *)view ).window.occlusionState & NSWindowOcclusionStateVisible ) != 0;
+	return (((__bridge NSWindow *)window ).occlusionState & NSWindowOcclusionStateVisible ) != 0;
 }
 
-// MTL_SHIM_MOVE, for tests: moves the view's window onto the next screen, as dragging it there
-// would. Returns whether it moved. Main thread only.
-int MTL_MoveToNextScreen( void *view )
+// MTL_SHIM_MOVE, for tests: moves the window onto the next screen, as dragging it there would.
+// Returns whether it moved. Main thread only.
+int MTL_MoveToNextScreen( void *window )
 {
-	NSWindow *win = ((__bridge NSView *)view ).window;
+	NSWindow *win = (__bridge NSWindow *)window;
 	NSArray<NSScreen *> *screens = [NSScreen screens];
 	NSUInteger i = [screens indexOfObject:win.screen];
 
