@@ -169,6 +169,7 @@ typedef struct
 	int dw[MAX_LEVELS], dh[MAX_LEVELS];
 	GLenum min_filter, mag_filter, wrap_s, wrap_t;
 	float aniso;
+	uint64_t used;               // cmd_serial of the newest command buffer that samples tex
 } mtex_t;
 
 // everything that changes how a draw comes out: a change starts a new Metal draw
@@ -405,6 +406,10 @@ static id<CAMetalDrawable> drawable;
 static id<MTLTexture> color_rt;  // what the frame draws into: the drawable's texture or offscreen
 static id<MTLTexture> offscreen; // for frames that aren't shown
 static id<MTLCommandBuffer> cmd;
+// command buffers are numbered as they are committed, and done_serial is the newest the GPU has
+// finished (set by completed handlers, on another thread): see orphan_texture
+static uint64_t cmd_serial = 1;
+static _Atomic uint64_t done_serial;
 static id<MTLRenderCommandEncoder> enc;
 static id<MTLTexture> depth_tex;
 static void *frame_pool;
@@ -1155,10 +1160,55 @@ static void realize_texture( mtex_t *t )
 	t->height = t->dh[0];
 	t->levels = levels;
 	t->sampler = nil;
+	t->used = 0;
 
 	for( int i = 0; i < levels; i++ )
 		upload_level( t, i, 0, 0, t->dw[i], t->dh[i], t->data[i] );
 	free_texture_data( t );
+}
+
+// Call before an update of t. When a draw that may not have run yet (collected, encoded or on the
+// GPU) samples t, t gets a new Metal texture with the same contents, so the update doesn't reach that
+// draw: it keeps the old one, bound on its encoder and kept by its command buffer. ref_gl does this
+// with the flashlight's lightmap: it fills it, draws, and fills it again in the same frame. skip: a
+// level the update replaces whole, which isn't copied
+static void orphan_texture( mtex_t *t, int skip )
+{
+	id<MTLTexture> tex;
+	uint8_t *buf;
+
+	if( t->used <= atomic_load( &done_serial ))
+		return;
+
+	@autoreleasepool
+	{
+		MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+			width:t->width height:t->height mipmapped:t->levels > 1];
+
+		desc.mipmapLevelCount = t->levels;
+		desc.usage = MTLTextureUsageShaderRead;
+		desc.storageMode = MTLStorageModeShared;
+		tex = [device newTextureWithDescriptor:desc];
+	}
+	buf = malloc( (size_t)t->width * t->height * 4 );
+	if( !tex || !buf )
+	{
+		free( buf );
+		return;
+	}
+	for( int i = 0; i < t->levels; i++ )
+	{
+		int w = imax( 1, t->width >> i ), h = imax( 1, t->height >> i );
+
+		if( i == skip )
+			continue;
+		[t->tex getBytes:buf bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D( 0, 0, w, h ) mipmapLevel:i];
+		[tex replaceRegion:MTLRegionMake2D( 0, 0, w, h ) mipmapLevel:i withBytes:buf bytesPerRow:(NSUInteger)w * 4];
+	}
+	free( buf );
+	t->tex = tex;
+	t->used = 0;
+	texture_changed( t );
 }
 
 // a realized texture gets more levels: the old ones are copied over
@@ -1210,7 +1260,8 @@ static void gl_TexImage2D( GLenum target, GLint level, GLint internalformat, GLs
 
 		if( texf == t->format && level < t->levels && w == lw && h == lh )
 		{
-			// the same texture again: updated in place
+			// the same texture again: updated in place, or in a copy, see orphan_texture
+			orphan_texture( t, level );
 			upload_level( t, level, 0, 0, w, h, rgba );
 			free( rgba );
 			return;
@@ -1268,7 +1319,12 @@ static void gl_TexSubImage2D( GLenum target, GLint level, GLint x, GLint y, GLsi
 
 	rgba = malloc( (size_t)w * h * 4 );
 	if( convert_pixels( rgba, pixels, w, h, format, type, t->format ))
+	{
+		int lw = imax( 1, t->width >> level ), lh = imax( 1, t->height >> level );
+
+		orphan_texture( t, x == 0 && y == 0 && w == lw && h == lh ? level : -1 );
 		upload_level( t, level, x, y, w, h, rgba );
+	}
 	else
 		LOG( "glTexSubImage2D: can't read format 0x%x type 0x%x\n", format, type );
 	free( rgba );
@@ -1742,8 +1798,15 @@ static bool begin_encoder( void )
 		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
 		rp.colorAttachments[0].clearColor = MTLClearColorMake( pending_color[0], pending_color[1], pending_color[2], pending_color[3] );
 	}
+	else if( restart_load )
+		rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
 	else
-		rp.colorAttachments[0].loadAction = restart_load ? MTLLoadActionLoad : MTLLoadActionDontCare;
+	{
+		// black where the frame draws nothing (ref_gl clears only with gl_clear 1): with DontCare
+		// those pixels show whatever the GPU's tile memory held, and Clear costs the same there
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake( 0.0, 0.0, 0.0, 1.0 );
+	}
 
 	rp.depthAttachment.texture = depth_tex;
 	rp.depthAttachment.storeAction = MTLStoreActionUnknown;
@@ -1810,8 +1873,11 @@ static void commit_and_wait( void )
 	end_encoder( true );
 	if( cmd )
 	{
+		uint64_t serial = cmd_serial++;
+
 		[cmd commit];
 		[cmd waitUntilCompleted];
+		atomic_store( &done_serial, serial );
 		cmd = nil;
 		restart_load = true;
 	}
@@ -1942,6 +2008,7 @@ static void apply_state( void )
 		if( t && t->tex )
 		{
 			tex = t->tex;
+			t->used = cmd_serial;
 			smp = texture_sampler( t );
 			fu.unit[u].mode = env_code( u );
 			fu.unit[u].format = t->format;
@@ -3053,6 +3120,7 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 
 	dispatch_semaphore_t sem = frame_sem;
 	bool timed = ( stats_on || pace_log ) && n;
+	uint64_t serial = cmd_serial++;
 	[cmd addCompletedHandler:^( id<MTLCommandBuffer> b ) {
 		double gpu = b.GPUEndTime > b.GPUStartTime ? b.GPUEndTime - b.GPUStartTime : 0.0;
 
@@ -3075,6 +3143,7 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 			}
 			pthread_mutex_unlock( &pace_lock );
 		}
+		atomic_store( &done_serial, serial );
 		dispatch_semaphore_signal( sem );
 	}];
 	[cmd commit];
