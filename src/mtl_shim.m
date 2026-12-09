@@ -395,11 +395,13 @@ static dispatch_semaphore_t frame_sem;
 static char renderer_name[128];
 static bool vsync_on = true;
 static int buffers = DRAWABLES;               // the window's buffers with vsync, see "Pacing with vsync"
+static int off_buffers = DRAWABLES;           // the window's buffers without vsync, MTL_SHIM_OFF_BUFFERS
 static id<CAMetalDrawable> ahead;             // with vsync: the buffer for the next frame, taken ahead
 static bool ahead_taken;                      //   (taken, and nil: the window gave none)
 static double let_go;                         //   and when it came, which let the frame go
 static bool closing;                          // MTL_ShimShutdown is running
 static bool was_visible;                      // the window has been on a screen, see window_shows
+static int waiting_limit = 2;                // MTL_SHIM_WAITING, see begin_frame
 
 // the frame
 static id<CAMetalDrawable> drawable;
@@ -1729,7 +1731,7 @@ static bool begin_frame( void )
 			take = false; // also when the window gave none
 		}
 	}
-	if( take && ( vsync_on ? window_shows() : pace_waiting() < 2 ))
+	if( take && ( vsync_on || waiting_limit <= 0 ? window_shows() : pace_waiting() < waiting_limit ))
 	{
 		double t1 = CACurrentMediaTime();
 
@@ -2851,6 +2853,10 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 
 	shim_log = log;
 	stats_on = getenv( "MTL_SHIM_STATS" ) != NULL;
+	// MTL_SHIM_WAITING=n, for tests: without vsync, a frame is drawn for the screen while fewer than n
+	// frames wait for it (2); 0: always, waiting for a window buffer if none is free
+	if( getenv( "MTL_SHIM_WAITING" ))
+		waiting_limit = atoi( getenv( "MTL_SHIM_WAITING" ));
 	if( getenv( "MTL_SHIM_PACELOG" ) && !pace_log )
 		pace_log = fopen( getenv( "MTL_SHIM_PACELOG" ), "w" );
 	if( pace_log )
@@ -2925,8 +2931,10 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 		const char *count = getenv( "MTL_SHIM_BUFFERS" );
 
 		buffers = count && atoi( count ) == 2 ? 2 : DRAWABLES;
-		if( vsync_on )
-			layer.maximumDrawableCount = buffers;
+		// MTL_SHIM_OFF_BUFFERS=2: two without vsync, for tests
+		count = getenv( "MTL_SHIM_OFF_BUFFERS" );
+		off_buffers = count && atoi( count ) == 2 ? 2 : DRAWABLES;
+		layer.maximumDrawableCount = vsync_on ? buffers : off_buffers;
 		ahead = nil;
 		ahead_taken = closing = was_visible = false;
 		frame_delayed = 0.0;
@@ -3002,7 +3010,7 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 		vsync_on = vsync != 0;
 		layer.displaySyncEnabled = vsync_on;
 		if( buffers != DRAWABLES )
-			layer.maximumDrawableCount = vsync_on ? buffers : DRAWABLES;
+			layer.maximumDrawableCount = vsync_on ? buffers : off_buffers;
 	}
 
 	if( !in_frame )
