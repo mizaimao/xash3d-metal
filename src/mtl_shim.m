@@ -387,6 +387,7 @@ static int num_textures;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static CAMetalLayer *layer;
+static int want_w, want_h;       // the engine's render size, see MTL_ShimSetSize
 static void *sdl_view;
 static id<MTLFunction> ff_vs, ff_fs, clear_vs, clear_fs;
 static MTLVertexDescriptor *vdesc;
@@ -1602,6 +1603,14 @@ Pacing (see pace above)
 
 ==============================================================================
 */
+// makes the window's buffers the engine's render size, see MTL_ShimSetSize. SDL sets them to the
+// window's pixels when it changes size
+static void set_size( void )
+{
+	if( layer && want_w > 0 && want_h > 0 && ( layer.drawableSize.width != want_w || layer.drawableSize.height != want_h ))
+		layer.drawableSize = CGSizeMake( want_w, want_h );
+}
+
 // frames given to the screen that it hasn't shown yet. The screen reports each frame, shown or
 // dropped, but not the ones it held when the window's Space was dragged to another screen in
 // Mission Control: two of those would keep every frame after them off the screen for good. So a
@@ -1754,6 +1763,7 @@ static bool begin_frame( void )
 			take = false; // also when the window gave none
 		}
 	}
+	set_size();
 	if( take && ( vsync_on || waiting_limit <= 0 ? window_shows() : pace_waiting() < waiting_limit ))
 	{
 		double t1 = CACurrentMediaTime();
@@ -3027,6 +3037,16 @@ static double frame_delay( void )
 	return wake - now;
 }
 
+// the engine's render size, from ref_gl before each MTL_ShimEndFrame. The window's pixels, but in
+// full screen on a screen macOS draws at more pixels than its panel has: then the panel's, and the
+// display scales the buffers (the engine's VID_ScreenPixels)
+void MTL_ShimSetSize( int width, int height )
+{
+	want_w = width;
+	want_h = height;
+	set_size();
+}
+
 void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 {
 	frame_delay_on = frame_delay_cvar != 0;
@@ -3277,14 +3297,14 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 				"waited %.2f ms for the GPU, %.2f ms for a window buffer at its start, %.2f ms for the next frame's, %.0f%% not shown; "
 				"on screen %.1f ms after drawing began (let go %.1f ms before that, handler %.1f ms after), "
 				"%u refreshes without a new frame (longest gap %.1f ms), animation error %.2f ms (largest %.1f ms, %u over 4 ms), "
-				"%d window buffers, %.0f Hz screen%s, %d frames waiting for the screen, %llu never reported\n",
+				"%d window buffers, %.0f Hz screen%s, %d frames waiting for the screen, %llu never reported, drawn at %dx%d\n",
 				frames / ( now - stats.last ), stats.prims / frames, stats.draws / frames, stats.applies / frames, stats.verts / frames,
 				gpu_ns / frames / 1e6, stats.cpu / frames * 1e3,
 				stats.wait_gpu / frames * 1e3, stats.wait / frames * 1e3, stats.wait_ahead / frames * 1e3, stats.unshown * 100.0 / frames,
 				shown > 0.0 ? delay / shown * 1e3 : 0.0, stats.ahead ? stats.lead / stats.ahead * 1e3 : 0.0,
 				shown > 0.0 ? handler / shown * 1e3 : 0.0, gaps, gap * 1e3,
 				anim * 1e3, anim_max * 1e3, anim_big,
-				(int)layer.maximumDrawableCount, period > 0.0 ? 1.0 / period : 0.0, vsync_on ? "" : " (vsync is off)", waiting, (unsigned long long)stats.lost );
+				(int)layer.maximumDrawableCount, period > 0.0 ? 1.0 / period : 0.0, vsync_on ? "" : " (vsync is off)", waiting, (unsigned long long)stats.lost , (int)layer.drawableSize.width, (int)layer.drawableSize.height );
 		}
 		memset( &stats, 0, sizeof( stats ));
 		gpu_ns = 0;

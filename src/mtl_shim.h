@@ -22,6 +22,8 @@ GNU General Public License for more details.
 int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ));
 // finishes the frame and shows it; vsync: wait for the display; frame_delay: with vsync, let the
 // game go as late as its frames allow (gl_frame_delay, see "Frame delay" in mtl_shim.m)
+// the engine's render size, before each MTL_ShimEndFrame: the window's buffers are made that size
+void MTL_ShimSetSize( int width, int height );
 void MTL_ShimEndFrame( int vsync, int frame_delay );
 void MTL_ShimShutdown( void );
 void *MTL_ShimGetProcAddress( const char *name );
