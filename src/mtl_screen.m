@@ -33,3 +33,20 @@ int MTL_WindowVisible( void *view )
 {
 	return (((__bridge NSView *)view ).window.occlusionState & NSWindowOcclusionStateVisible ) != 0;
 }
+
+// MTL_SHIM_MOVE, for tests: moves the view's window onto the next screen, as dragging it there
+// would. Returns whether it moved. Main thread only.
+int MTL_MoveToNextScreen( void *view )
+{
+	NSWindow *win = ((__bridge NSView *)view ).window;
+	NSArray<NSScreen *> *screens = [NSScreen screens];
+	NSUInteger i = [screens indexOfObject:win.screen];
+
+	if( screens.count < 2 || i == NSNotFound )
+		return 0;
+
+	NSRect to = screens[( i + 1 ) % screens.count].visibleFrame, f = win.frame;
+
+	[win setFrameOrigin:NSMakePoint( NSMidX( to ) - f.size.width / 2, NSMidY( to ) - f.size.height / 2 )];
+	return win.screen == screens[( i + 1 ) % screens.count];
+}

@@ -47,6 +47,7 @@ extern const char mtl_shader_source[];
 // mtl_screen.m: the refresh period of the screen the view's window is on, 0 when it is on none
 extern double MTL_ScreenPeriod( void *view );
 extern int MTL_WindowVisible( void *view );
+extern int MTL_MoveToNextScreen( void *view );
 
 #ifndef GL_MIRRORED_REPEAT
 #define GL_MIRRORED_REPEAT 0x8370
@@ -88,6 +89,8 @@ extern void objc_autoreleasePoolPop( void *pool );
 #define MAX_LEVELS     15
 #define FRAMES         3            // frames the CPU may be ahead of the GPU
 #define DRAWABLES      3            // the window's buffers; CAMetalLayer allows 2 or 3
+#define LOST_AFTER     0.25         // s a frame given to the screen may go unreported, see pace_waiting
+#define GIVEN_RING     8            // the times frames were given, see pace_waiting
 #define VCHUNK         ( 1 << 17 )  // vertices in one buffer of the frame
 #define ICHUNK         ( 1 << 19 )  // indices in one buffer of the frame
 #define DEPTH_FORMAT   MTLPixelFormatDepth32Float_Stencil8
@@ -246,7 +249,7 @@ static struct
 {
 	uint64_t frames, prims, draws, applies, verts;
 	double wait, wait_gpu, wait_ahead, lead, last, cpu;
-	uint64_t unshown, ahead;
+	uint64_t unshown, ahead, lost;
 } stats;
 static _Atomic uint64_t gpu_ns;
 static double frame_begin;                    // when this frame's drawing started,
@@ -336,6 +339,7 @@ static struct
 	// under pace_lock: the presented and completed handlers run on threads of Metal's
 	uint64_t presented;  // frames given to the screen
 	uint64_t shown;      // the newest of them the screen has shown or dropped
+	double given_at[GIVEN_RING]; // when frame n was given to the screen, at n % GIVEN_RING
 	// frame delay
 	double refresh;              // the newest presentedTime: a refresh of the screen
 	double fd_period;            // the screen's period when the last frame ended
@@ -402,6 +406,7 @@ static double let_go;                         //   and when it came, which let t
 static bool closing;                          // MTL_ShimShutdown is running
 static bool was_visible;                      // the window has been on a screen, see window_shows
 static int waiting_limit = 2;                // MTL_SHIM_WAITING, see begin_frame
+static double move_at = -1.0;               // MTL_SHIM_MOVE, see MTL_ShimEndFrame
 
 // the frame
 static id<CAMetalDrawable> drawable;
@@ -1597,12 +1602,30 @@ Pacing (see pace above)
 
 ==============================================================================
 */
-// frames given to the screen that it hasn't shown yet
+// frames given to the screen that it hasn't shown yet. The screen reports each frame, shown or
+// dropped, but not the ones it held when the window's Space was dragged to another screen in
+// Mission Control: two of those would keep every frame after them off the screen for good. So a
+// frame it hasn't reported LOST_AFTER after it was given counts as gone, with those after it
 static int pace_waiting( void )
 {
+	static bool logged;
+	int lost = 0;
+
 	pthread_mutex_lock( &pace_lock );
+	if( pace.shown < pace.presented && CACurrentMediaTime() - pace.given_at[( pace.shown + 1 ) % GIVEN_RING] > LOST_AFTER )
+	{
+		lost = (int)( pace.presented - pace.shown );
+		pace.shown = pace.presented;
+	}
 	int n = (int)( pace.presented - pace.shown );
 	pthread_mutex_unlock( &pace_lock );
+
+	stats.lost += lost;
+	if( lost && !logged )
+	{
+		logged = true;
+		LOG( "the screen didn't report %d frames given to it; they no longer count as waiting\n", lost );
+	}
 	return n;
 }
 
@@ -2857,6 +2880,9 @@ int MTL_ShimInit( void *window, void (*log)( const char *fmt, ... ))
 	// frames wait for it (2); 0: always, waiting for a window buffer if none is free
 	if( getenv( "MTL_SHIM_WAITING" ))
 		waiting_limit = atoi( getenv( "MTL_SHIM_WAITING" ));
+	// MTL_SHIM_MOVE=s, for tests: moves the window onto the next screen that long after the start
+	if( getenv( "MTL_SHIM_MOVE" ) && move_at < 0.0 )
+		move_at = CACurrentMediaTime() + atof( getenv( "MTL_SHIM_MOVE" ));
 	if( getenv( "MTL_SHIM_PACELOG" ) && !pace_log )
 		pace_log = fopen( getenv( "MTL_SHIM_PACELOG" ), "w" );
 	if( pace_log )
@@ -3005,6 +3031,13 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 {
 	frame_delay_on = frame_delay_cvar != 0;
 
+	if( move_at > 0.0 && CACurrentMediaTime() >= move_at && sdl_view )
+	{
+		move_at = 0.0;
+		LOG( "MTL_SHIM_MOVE: %s the window to the next screen, %d frames waiting for the screen\n",
+			MTL_MoveToNextScreen( sdl_view ) ? "moved" : "couldn't move", pace_waiting() );
+	}
+
 	if(( vsync != 0 ) != vsync_on )
 	{
 		vsync_on = vsync != 0;
@@ -3037,6 +3070,7 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 
 		pthread_mutex_lock( &pace_lock );
 		n = ++pace.presented;
+		pace.given_at[n % GIVEN_RING] = CACurrentMediaTime();
 		if( timed )
 		{
 			__typeof__( pace.trace[0] ) *f = &pace.trace[n % PACE_TRACE];
@@ -3234,6 +3268,7 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 		pace.s_delay = pace.s_handler = pace.s_gap = 0.0;
 		pace.s_prints = 0;
 		pace.period = period;
+		int waiting = (int)( pace.presented - pace.shown );
 		pthread_mutex_unlock( &pace_lock );
 
 		if( stats.last > 0.0 )
@@ -3242,14 +3277,14 @@ void MTL_ShimEndFrame( int vsync, int frame_delay_cvar )
 				"waited %.2f ms for the GPU, %.2f ms for a window buffer at its start, %.2f ms for the next frame's, %.0f%% not shown; "
 				"on screen %.1f ms after drawing began (let go %.1f ms before that, handler %.1f ms after), "
 				"%u refreshes without a new frame (longest gap %.1f ms), animation error %.2f ms (largest %.1f ms, %u over 4 ms), "
-				"%d window buffers, %.0f Hz screen%s\n",
+				"%d window buffers, %.0f Hz screen%s, %d frames waiting for the screen, %llu never reported\n",
 				frames / ( now - stats.last ), stats.prims / frames, stats.draws / frames, stats.applies / frames, stats.verts / frames,
 				gpu_ns / frames / 1e6, stats.cpu / frames * 1e3,
 				stats.wait_gpu / frames * 1e3, stats.wait / frames * 1e3, stats.wait_ahead / frames * 1e3, stats.unshown * 100.0 / frames,
 				shown > 0.0 ? delay / shown * 1e3 : 0.0, stats.ahead ? stats.lead / stats.ahead * 1e3 : 0.0,
 				shown > 0.0 ? handler / shown * 1e3 : 0.0, gaps, gap * 1e3,
 				anim * 1e3, anim_max * 1e3, anim_big,
-				(int)layer.maximumDrawableCount, period > 0.0 ? 1.0 / period : 0.0, vsync_on ? "" : " (vsync is off)" );
+				(int)layer.maximumDrawableCount, period > 0.0 ? 1.0 / period : 0.0, vsync_on ? "" : " (vsync is off)", waiting, (unsigned long long)stats.lost );
 		}
 		memset( &stats, 0, sizeof( stats ));
 		gpu_ns = 0;
